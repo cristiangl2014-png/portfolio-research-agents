@@ -1,0 +1,46 @@
+{
+  "ticker": "EXETF.L",
+  "asset_type": "etf",
+  "fetched_at_utc": "2026-12-23T17:00:00Z",
+  "sources_used": ["yfinance", "fred_dgs10"],
+  "filing_period": null,
+  "warnings": [],
+  "currencies": {
+    "trading_currency": "USD",
+    "reporting_currency": null,
+    "fx_rate_used": null,
+    "fx_mismatch": false
+  },
+  "market": {
+    "current_price": 620.5,
+    "market_cap": null,
+    "shares_outstanding": null,
+    "price_change_1d_pct": 0.25,
+    "high_52w": 640.0,
+    "low_52w": 520.0,
+    "drawdown_52w_pct": -3.0469,
+    "return_1y_pct": 16.2,
+    "volatility_1y_pct": 14.5,
+    "beta": null,
+    "dividend_yield_pct": null,
+    "eps_forward": null,
+    "earnings_growth_estimate_pct": null
+  },
+  "fundamentals": null,
+  "etf_metrics": {
+    "expense_ratio_pct": 0.07,
+    "aum": 100000000000.0,
+    "category": "Large Blend",
+    "fund_family": "Example ETFs",
+    "yield_pct": 0.0,
+    "top_holdings": [
+      {"symbol": "AAA", "name": "Alpha Corp", "weight_pct": 6.5}
+    ]
+  },
+  "macro": {
+    "risk_free_rate_10y": 4.0,
+    "risk_free_rate_as_of": "2026-12-22",
+    "source": "fred_dgs10"
+  },
+  "headlines": []
+}
