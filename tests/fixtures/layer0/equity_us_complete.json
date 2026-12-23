@@ -1,0 +1,61 @@
+{
+  "ticker": "EXUS",
+  "asset_type": "equity_us",
+  "fetched_at_utc": "2026-12-23T17:00:00Z",
+  "sources_used": ["edgar", "yfinance", "fred_dgs10"],
+  "filing_period": "10-K 2026-06-30",
+  "warnings": [],
+  "currencies": {
+    "trading_currency": "USD",
+    "reporting_currency": "USD",
+    "fx_rate_used": null,
+    "fx_mismatch": false
+  },
+  "market": {
+    "current_price": 100.0,
+    "market_cap": 1000000000.0,
+    "shares_outstanding": 10000000.0,
+    "price_change_1d_pct": -0.5,
+    "high_52w": 110.0,
+    "low_52w": 80.0,
+    "drawdown_52w_pct": -9.0909,
+    "return_1y_pct": 18.5,
+    "volatility_1y_pct": 22.0,
+    "beta": 1.0,
+    "dividend_yield_pct": 1.0,
+    "eps_forward": 6.25,
+    "earnings_growth_estimate_pct": 12.5
+  },
+  "fundamentals": {
+    "revenue_ttm": 500000000.0,
+    "revenue_fy_latest": 500000000.0,
+    "revenue_prev_fy": 400000000.0,
+    "gross_profit_ttm": 300000000.0,
+    "operating_income_ttm": 150000000.0,
+    "ebitda_ttm": 180000000.0,
+    "net_income_ttm": 100000000.0,
+    "net_income_fy_latest": 100000000.0,
+    "net_income_prev_fy": 80000000.0,
+    "operating_cash_flow_ttm": 140000000.0,
+    "capex_ttm": 40000000.0,
+    "total_debt": 200000000.0,
+    "cash_and_equivalents": 50000000.0,
+    "total_equity": 400000000.0,
+    "shares_diluted": 10000000.0,
+    "eps_ttm": 10.0
+  },
+  "etf_metrics": null,
+  "macro": {
+    "risk_free_rate_10y": 4.0,
+    "risk_free_rate_as_of": "2026-12-22",
+    "source": "fred_dgs10"
+  },
+  "headlines": [
+    {
+      "title": "Example US Corp posts quarterly results",
+      "source": "ExampleWire",
+      "published_at": "2026-12-20T12:00:00Z",
+      "url": "https://example.com/news/1"
+    }
+  ]
+}

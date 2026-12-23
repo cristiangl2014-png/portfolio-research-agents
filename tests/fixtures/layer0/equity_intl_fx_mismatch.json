@@ -1,0 +1,56 @@
+{
+  "ticker": "EXADR.EU",
+  "asset_type": "equity_intl",
+  "fetched_at_utc": "2026-12-23T17:00:00Z",
+  "sources_used": ["yfinance", "fred_dgs10"],
+  "filing_period": null,
+  "warnings": [
+    "SEC EDGAR omitido: EXADR.EU es equity_intl (emisor no estadounidense)"
+  ],
+  "currencies": {
+    "trading_currency": "EUR",
+    "reporting_currency": "USD",
+    "fx_rate_used": null,
+    "fx_mismatch": true
+  },
+  "market": {
+    "current_price": 50.0,
+    "market_cap": 500000000.0,
+    "shares_outstanding": 10000000.0,
+    "price_change_1d_pct": 0.8,
+    "high_52w": 55.0,
+    "low_52w": 40.0,
+    "drawdown_52w_pct": -9.0909,
+    "return_1y_pct": 10.0,
+    "volatility_1y_pct": 20.0,
+    "beta": 0.9,
+    "dividend_yield_pct": 2.0,
+    "eps_forward": 4.0,
+    "earnings_growth_estimate_pct": 10.0
+  },
+  "fundamentals": {
+    "revenue_ttm": 400000000.0,
+    "revenue_fy_latest": 400000000.0,
+    "revenue_prev_fy": 350000000.0,
+    "gross_profit_ttm": 200000000.0,
+    "operating_income_ttm": 100000000.0,
+    "ebitda_ttm": 120000000.0,
+    "net_income_ttm": 80000000.0,
+    "net_income_fy_latest": 80000000.0,
+    "net_income_prev_fy": 70000000.0,
+    "operating_cash_flow_ttm": 90000000.0,
+    "capex_ttm": 20000000.0,
+    "total_debt": 100000000.0,
+    "cash_and_equivalents": 40000000.0,
+    "total_equity": 320000000.0,
+    "shares_diluted": 10000000.0,
+    "eps_ttm": 8.0
+  },
+  "etf_metrics": null,
+  "macro": {
+    "risk_free_rate_10y": 4.0,
+    "risk_free_rate_as_of": "2026-12-22",
+    "source": "fred_dgs10"
+  },
+  "headlines": []
+}
