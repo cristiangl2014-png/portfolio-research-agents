@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "portfolio-research-agents"
+version = "0.1.0"
+description = "Sistema gratuito y automatizado de investigación fundamental de cartera a largo plazo."
+requires-python = ">=3.11"
+dependencies = [
+    "langgraph>=1.0",
+    "pydantic>=2.10",
+    # edgartools>=6.7 requiere Python >=3.11 y arrastra httpx2 + pyarrow;
+    # se evita fijar versión exacta (==) hasta crear lockfile en .venv.
+    "edgartools>=6.7",
+    # yfinance publica parches frecuentes por cambios de Yahoo Finance; no fijar == todavía.
+    "yfinance>=1.0",
+    "httpx>=0.28",
+    "python-dotenv>=1.0",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["src*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-ra"

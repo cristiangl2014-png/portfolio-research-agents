@@ -1,0 +1,36 @@
+# Secretos y entorno local
+.env
+.env.*
+!.env.example
+
+# Configuraciones personales de cartera (no commitear tickers/pesos privados ni datos sensibles)
+*.local.yaml
+*.local.yml
+
+# Caché local de descargas y snapshots intermedios
+data/cache/*
+!data/cache/.gitkeep
+
+# Entornos virtuales Python
+.venv/
+venv/
+env/
+
+# Artefactos de Python y testing
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Empaquetado
+*.egg-info/
+dist/
+build/
+
+# Sistema operativo / IDE
+.DS_Store
+Thumbs.db
