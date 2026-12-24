@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import io
 import json
+import logging
 import re
 from pathlib import Path
 from types import SimpleNamespace
@@ -293,6 +294,7 @@ def test_dry_run_formats_preview_writes_memory_and_never_calls_telegram(
             "--tickers",
             "EXUS",
             "--dry-run",
+            "--single-model",
             "--min-llm-interval",
             "0",
             "--memory-dir",
@@ -348,6 +350,7 @@ def test_ruido_is_suppressed_in_telegram_by_default_and_sent_with_flag(
         "daily",
         "--tickers",
         "EXUS",
+        "--single-model",
         "--min-llm-interval",
         "0",
         "--memory-dir",
@@ -391,6 +394,7 @@ def test_skip_memory_write_does_not_persist_history(
             "--config",
             str(config_path),
             "--dry-run",
+            "--single-model",
             "--tickers",
             "EXUS",
             "--skip-memory-write",
@@ -435,6 +439,7 @@ def test_one_ticker_failure_does_not_stop_batch(
             "--config",
             str(config_path),
             "--dry-run",
+            "--single-model",
             "--tickers",
             "BROKEN,EXUS",
             "--skip-memory-write",
@@ -510,6 +515,7 @@ def test_dry_run_preview_is_structured_html_without_raw_json(
             "--tickers",
             "EXUS",
             "--dry-run",
+            "--single-model",
             "--skip-memory-write",
             "--min-llm-interval",
             "0",
@@ -531,11 +537,11 @@ def test_dry_run_preview_is_structured_html_without_raw_json(
     assert "<b>Calidad datos</b>: partial" in out
 
     assert "<b>Cifras Capa 0</b>" in out
-    assert "<b>Precio actual</b>: 100.00 USD" in out
-    assert "<b>DCF intrínseco</b>: 184.23 USD" in out
-    assert "<b>Upside DCF</b>: 84.23%" in out
+    assert "<b>Precio actual</b>: 100,00 USD" in out
+    assert "<b>DCF intrínseco</b>: 184,23 USD" in out
+    assert "<b>Upside DCF</b>: 84,23%" in out
     assert "<b>Periodo financiero</b>: FY 2026-06-30" in out
-    assert "<b>Peso objetivo</b>: 60.0%" in out
+    assert "<b>Peso objetivo</b>: 60,0%" in out
 
     assert "<b>Resumen</b>" in out
     assert "Resumen con &lt;tag&gt; y → seguro." in out
@@ -560,6 +566,10 @@ def test_dry_run_preview_is_structured_html_without_raw_json(
     assert "Discrepancia &lt;EDGAR&gt; vs yfinance" in out
     assert "short_term_investments ausente" in out
     assert "<b>Campos faltantes</b>" in out
+    assert "<b>Deuda neta</b>: 150,00 M USD" in out
+    assert "<b>Caja neta</b>" not in out
+    assert "\n\n• <b>LLM</b>" not in out
+    assert "\n• <b>LLM</b>: llm_calls=5" in out
     assert "llm_calls=5" in out
     assert "proveedores=fake" in out
     assert "modelos=fake-model" in out
@@ -605,6 +615,7 @@ def test_dry_run_etf_preview_shows_ter_yield_and_na_dcf(
             "--tickers",
             "CSPX.L",
             "--dry-run",
+            "--single-model",
             "--skip-memory-write",
             "--min-llm-interval",
             "0",
@@ -617,15 +628,18 @@ def test_dry_run_etf_preview_shows_ter_yield_and_na_dcf(
     out = capsys.readouterr().out
     assert rc == 0
     assert '{"accion"' not in out
-    assert "<b>Precio actual</b>: 620.50 USD" in out
+    assert "<b>Precio actual</b>: 620,50 USD" in out
     assert "<b>DCF intrínseco</b>: N/A" in out
     assert "<b>Upside DCF</b>: N/A" in out
-    assert "<b>TER</b>: 0.07%" in out
-    assert "<b>Yield</b>: 0.00%" in out
+    assert "<b>TER</b>: 0,07%" in out
+    assert "<b>Yield</b>: 0,00%" in out
     assert "Periodo financiero" not in out
-    assert "<b>Peso objetivo</b>: 25.0%" in out
+    assert "<b>Peso objetivo</b>: 25,0%" in out
     assert "<b>Alertas / faltantes</b>" in out
     assert "<b>Campos faltantes</b>: etf_metrics.aum" in out
+    # Un ETF nunca muestra etiqueta de caja/deuda neta societaria.
+    assert "<b>Caja neta</b>" not in out
+    assert "<b>Deuda neta</b>" not in out
 
 
 def test_main_tolerates_stream_without_reconfigure_and_unicode_arrow(
@@ -658,6 +672,7 @@ def test_main_tolerates_stream_without_reconfigure_and_unicode_arrow(
             "--config",
             str(config_path),
             "--dry-run",
+            "--single-model",
             "--skip-memory-write",
             "--tickers",
             "EXUS",
@@ -711,3 +726,231 @@ def test_formatter_notification_mapping_message_is_not_raw_json() -> None:
     assert "<b>accion</b>: PROFUNDIZAR" in text
     assert "<b>precio</b>: N/A" in text
     assert "&lt;b&gt;riesgo&lt;/b&gt;" in text
+
+
+def test_dry_run_preview_spanish_numbers_and_caja_neta_sign(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    config_path = _write_config(tmp_path, [_position("EXUS")])
+    monkeypatch.setattr(
+        main_module, "load_settings", lambda: Settings.from_env(env={})
+    )
+
+    def fake_fetch(ticker: str, asset_type: str, **kwargs: Any) -> dict[str, Any]:
+        bundle = _bundle_for(ticker, asset_type)
+        bundle["market"]["current_price"] = 460.21
+        bundle["fundamentals"]["net_debt"] = -150.0
+        return bundle
+
+    monkeypatch.setattr(main_module, "fetch_ticker_bundle", fake_fetch)
+    fake_llm = _FakeLLMClient(manager_action="VIGILAR")
+    monkeypatch.setattr(main_module, "LLMClient", lambda **kwargs: fake_llm)
+    rc = main_module.main(
+        [
+            "--config",
+            str(config_path),
+            "--cadence",
+            "weekly",
+            "--tickers",
+            "EXUS",
+            "--dry-run",
+            "--single-model",
+            "--skip-memory-write",
+            "--min-llm-interval",
+            "0",
+            "--memory-dir",
+            str(tmp_path / "memory"),
+            "--cache-dir",
+            str(tmp_path / "cache"),
+        ]
+    )
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "<b>Precio actual</b>: 460,21 USD" in out
+    assert re.search(r"<b>DCF intrínseco</b>: \d+,\d{2} USD", out)
+    assert re.search(r"<b>Upside DCF</b>: -?\d+,\d{2}%", out)
+    # net_debt_used negativo => caja neta positiva; nunca "caja neta negativa".
+    assert "<b>Caja neta</b>: 150,00 USD" in out
+    assert "<b>Deuda neta</b>" not in out
+    assert "Caja neta</b>: -" not in out
+    assert "\n\n• <b>LLM</b>" not in out
+
+
+def test_dry_run_preview_compact_caja_neta_in_mil_m(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    config_path = _write_config(tmp_path, [_position("EXUS")])
+    monkeypatch.setattr(
+        main_module, "load_settings", lambda: Settings.from_env(env={})
+    )
+
+    def fake_fetch(ticker: str, asset_type: str, **kwargs: Any) -> dict[str, Any]:
+        bundle = _bundle_for(ticker, asset_type)
+        bundle["fundamentals"]["net_debt"] = -20_017_000_000.0
+        return bundle
+
+    monkeypatch.setattr(main_module, "fetch_ticker_bundle", fake_fetch)
+    fake_llm = _FakeLLMClient(manager_action="VIGILAR")
+    monkeypatch.setattr(main_module, "LLMClient", lambda **kwargs: fake_llm)
+    rc = main_module.main(
+        [
+            "--config",
+            str(config_path),
+            "--cadence",
+            "weekly",
+            "--tickers",
+            "EXUS",
+            "--dry-run",
+            "--single-model",
+            "--skip-memory-write",
+            "--min-llm-interval",
+            "0",
+            "--memory-dir",
+            str(tmp_path / "memory"),
+            "--cache-dir",
+            str(tmp_path / "cache"),
+        ]
+    )
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "<b>Caja neta</b>: 20,02 mil M USD" in out
+    assert "20.017.000.000" not in out
+    assert main_module._format_compact_amount(4_865_000_000, "EUR") == "4,87 mil M EUR"
+
+
+def test_main_uses_models_yaml_router_when_config_exists(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    config_path = _write_config(tmp_path, [_position("EXUS")])
+    monkeypatch.setattr(
+        main_module, "load_settings", lambda: Settings.from_env(env={})
+    )
+    monkeypatch.setattr(
+        main_module,
+        "fetch_ticker_bundle",
+        lambda ticker, asset_type, **kwargs: _bundle_for(ticker, asset_type),
+    )
+    fake_llm = _FakeLLMClient(manager_action="VIGILAR")
+    captured: dict[str, Any] = {}
+
+    class _FakeRouter:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def for_role(self, role: str) -> _FakeLLMClient:
+            return fake_llm
+
+        def for_node(self, node: str) -> _FakeLLMClient:
+            return fake_llm
+
+        def close(self) -> None:
+            self.closed = True
+
+    fake_router = _FakeRouter()
+
+    class _FakeLLMRouter:
+        @classmethod
+        def from_settings(cls, settings, models_config, **kwargs):
+            captured["models_config"] = models_config
+            captured["kwargs"] = kwargs
+            return fake_router
+
+        def __init__(self, *args, **kwargs):
+            raise AssertionError("main debe usar LLMRouter.from_settings")
+
+    monkeypatch.setattr(main_module, "LLMRouter", _FakeLLMRouter)
+    monkeypatch.setattr(
+        main_module,
+        "LLMClient",
+        lambda **kwargs: (_ for _ in ()).throw(
+            AssertionError("No debe usarse LLMClient legacy si existe models.yaml")
+        ),
+    )
+
+    rc = main_module.main(
+        [
+            "--config",
+            str(config_path),
+            "--cadence",
+            "weekly",
+            "--tickers",
+            "EXUS",
+            "--dry-run",
+            "--skip-memory-write",
+            "--min-llm-interval",
+            "0",
+            "--memory-dir",
+            str(tmp_path / "memory"),
+            "--cache-dir",
+            str(tmp_path / "cache"),
+        ]
+    )
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "accion=VIGILAR" in out
+    assert len(fake_llm.calls) == 5
+    assert captured["models_config"].node_roles["debate_bear"] == "critical"
+    assert fake_router.closed is True
+
+
+def test_main_falls_back_to_legacy_llm_client_when_models_yaml_missing(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+    caplog,
+) -> None:
+    config_path = _write_config(tmp_path, [_position("EXUS")])
+    monkeypatch.setattr(
+        main_module, "load_settings", lambda: Settings.from_env(env={})
+    )
+    monkeypatch.setattr(
+        main_module,
+        "fetch_ticker_bundle",
+        lambda ticker, asset_type, **kwargs: _bundle_for(ticker, asset_type),
+    )
+    fake_llm = _FakeLLMClient(manager_action="VIGILAR")
+    monkeypatch.setattr(main_module, "LLMClient", lambda **kwargs: fake_llm)
+    monkeypatch.setattr(
+        main_module,
+        "LLMRouter",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("No debe usarse LLMRouter sin models.yaml")
+        ),
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="src.main"):
+        rc = main_module.main(
+            [
+                "--config",
+                str(config_path),
+                "--models-config",
+                str(tmp_path / "missing_models.yaml"),
+                "--cadence",
+                "weekly",
+                "--tickers",
+                "EXUS",
+                "--dry-run",
+                "--skip-memory-write",
+                "--min-llm-interval",
+                "0",
+                "--memory-dir",
+                str(tmp_path / "memory"),
+                "--cache-dir",
+                str(tmp_path / "cache"),
+            ]
+        )
+    capsys.readouterr()
+    assert rc == 0
+    assert len(fake_llm.calls) == 5
+    assert fake_llm.closed is True
+    assert any(
+        "missing_models.yaml" in record.getMessage()
+        and "legacy" in record.getMessage()
+        for record in caplog.records
+    )

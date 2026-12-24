@@ -38,10 +38,14 @@ class FakeLLMClient:
         triage_material: bool = True,
         manager_action: str = "VIGILAR",
         fail_on_schema: type[Any] | None = None,
+        provider: str = "fake",
+        model: str = "fake-model",
     ) -> None:
         self.triage_material = triage_material
         self.manager_action = manager_action
         self.fail_on_schema = fail_on_schema
+        self.provider = provider
+        self.model = model
         self.calls: list[SimpleNamespace] = []
 
     def generate_json(
@@ -65,7 +69,7 @@ class FakeLLMClient:
         if self.fail_on_schema is not None and schema is self.fail_on_schema:
             raise LLMAllProvidersError("fallo total simulado de proveedores")
 
-        response = LLMResponse(text="{}", provider="fake", model="fake-model")
+        response = LLMResponse(text="{}", provider=self.provider, model=self.model)
         if schema is NewsTriageOutput:
             parsed = NewsTriageOutput(
                 has_material_event=self.triage_material,
@@ -305,7 +309,7 @@ def test_weekly_runs_fundamental_triage_debate_and_manager_with_memory(
         ManagerDecision,
     ]
     assert "Bearer" not in " ".join(c.system_prompt for c in fake.calls)
-    assert all(2500 <= call.max_tokens <= 3500 for call in fake.calls)
+    assert [call.max_tokens for call in fake.calls] == [3000, 3000, 3000, 8192, 8192]
     assert report.action == "PROFUNDIZAR"
     assert report.manager_decision is not None
     assert report.manager_decision.action == "PROFUNDIZAR"
@@ -428,3 +432,252 @@ def test_build_committee_graph_is_compiled_with_injected_client() -> None:
     assert hasattr(compiled, "invoke")
     with pytest.raises(TypeError):
         build_committee_graph(object())
+
+
+def test_router_assigns_expected_role_to_each_node_and_records_models() -> None:
+    from src.config import load_models_config
+
+    models_config = load_models_config(
+        Path(__file__).resolve().parents[1] / "config" / "models.yaml"
+    )
+    assert models_config.node_roles["debate_bear"] == "critical"
+    assert models_config.node_roles["manager"] == "critical"
+    assert models_config.node_roles["triage_news"] == "bulk"
+    assert models_config.node_roles["fundamental_analyst"] == "bulk"
+    assert models_config.node_roles["debate_bull"] == "bulk"
+
+    bulk = FakeLLMClient(provider="fake-bulk", model="bulk-model")
+    critical = FakeLLMClient(provider="fake-critical", model="critical-model")
+    router = {"bulk": bulk, "critical": critical}
+    snapshot = _load_snapshot("equity_us_complete.json")
+    report = run_committee(
+        snapshot,
+        cadence="weekly",
+        llm_router=router,
+        node_roles=models_config.node_roles,
+        memory_store=MemoryStore(Path("unused-memory-not-created")),
+        debate_rounds=1,
+    )
+
+    assert [call.schema for call in bulk.calls] == [
+        FundamentalAnalysisOutput,
+        NewsTriageOutput,
+        DebateArgument,
+    ]
+    assert [call.schema for call in critical.calls] == [
+        DebateArgument,
+        ManagerDecision,
+    ]
+    # Bear y Manager usan el pool critical; Bull/Triage/Fundamental el bulk.
+    assert critical.calls[0].schema is DebateArgument
+    assert "Abogado del Diablo" in critical.calls[0].system_prompt
+    assert [call.schema for call in bulk.calls].count(DebateArgument) == 1
+    assert report.llm_calls == 5
+    assert report.providers_used == ["fake-bulk", "fake-critical"]
+    assert report.models_used == ["bulk-model", "critical-model"]
+    assert report.error is None
+
+
+def test_prompts_include_net_debt_etf_accumulation_lease_and_mos_rules() -> None:
+    rules = prompts.ANTI_HALLUCINATION_RULES
+    for expected in (
+        "caja_neta_positiva",
+        "deuda_neta_positiva",
+        "la empresa tiene MÁS efectivo que deuda",
+        "NO escribir 'caja neta negativa'",
+        "lease liabilities",
+        "arrendamientos",
+        "debt_used",
+        "upside_pct",
+        "margin_of_safety_pct",
+        "PROHIBIDO mezclarlas o intercambiar el porcentaje",
+    ):
+        assert expected in rules
+
+    etf = prompts.FUNDAMENTAL_ETF_SYSTEM_PROMPT
+    for expected in (
+        "ETF",
+        "acumulación",
+        "yield 0%",
+        "beta",
+        "market_cap",
+        "shares_outstanding",
+    ):
+        assert expected in etf
+    for system_prompt in (
+        prompts.NEWS_TRIAGE_SYSTEM_PROMPT,
+        prompts.FUNDAMENTAL_EQUITY_SYSTEM_PROMPT,
+        prompts.FUNDAMENTAL_ETF_SYSTEM_PROMPT,
+        prompts.BULL_SYSTEM_PROMPT,
+        prompts.BEAR_SYSTEM_PROMPT,
+        prompts.MANAGER_SYSTEM_PROMPT,
+    ):
+        assert "caja_neta_positiva" in system_prompt
+        assert "lease liabilities" in system_prompt
+        assert "margin_of_safety_pct" in system_prompt
+
+
+def test_role_specific_max_tokens_use_critical_pool_for_bear_and_manager() -> None:
+    snapshot = _load_snapshot("equity_us_complete.json")
+    fake = FakeLLMClient()
+    run_committee(
+        snapshot,
+        cadence="weekly",
+        llm_client=fake,
+        memory_store=MemoryStore(Path("unused-memory-not-created")),
+        debate_rounds=1,
+        critical_max_tokens=7000,
+        bulk_max_tokens=2500,
+    )
+    assert [call.schema for call in fake.calls] == [
+        FundamentalAnalysisOutput,
+        NewsTriageOutput,
+        DebateArgument,
+        DebateArgument,
+        ManagerDecision,
+    ]
+    assert [call.max_tokens for call in fake.calls] == [
+        2500,
+        2500,
+        2500,
+        7000,
+        7000,
+    ]
+
+
+def test_prompts_include_anti_cross_and_etf_absence_prohibition() -> None:
+    rules = prompts.ANTI_HALLUCINATION_RULES
+    assert "asignación personal directa del inversor" in rules
+    assert (
+        "PROHIBIDO vincularlo o atribuirlo a cualquier ETF, fondo o inversor "
+        "institucional citado en noticias o datos"
+        in rules
+    )
+    etf = prompts.FUNDAMENTAL_ETF_SYSTEM_PROMPT
+    assert "PROHIBIDO citar la ausencia de beta, market_cap o" in etf
+    assert "shares_outstanding" in etf
+    assert '"En contra (Bear)" / red_flags' in etf
+    for system_prompt in (
+        prompts.NEWS_TRIAGE_SYSTEM_PROMPT,
+        prompts.FUNDAMENTAL_EQUITY_SYSTEM_PROMPT,
+        prompts.FUNDAMENTAL_ETF_SYSTEM_PROMPT,
+        prompts.BULL_SYSTEM_PROMPT,
+        prompts.BEAR_SYSTEM_PROMPT,
+        prompts.MANAGER_SYSTEM_PROMPT,
+    ):
+        assert "asignación personal directa del inversor" in system_prompt
+        assert "cualquier ETF, fondo o inversor institucional" in system_prompt
+
+
+def test_base_context_derives_positive_and_negative_net_debt_without_inversion() -> None:
+    snapshot = _load_snapshot("equity_us_complete.json")
+    assert snapshot.dcf is not None and snapshot.dcf.assumptions is not None
+    assert snapshot.dcf.assumptions.net_debt_used > 0
+    context = prompts.build_base_context(
+        ticker="EXUS",
+        target_weight_pct=10.0,
+        thesis_notes="Tesis",
+        snapshot=snapshot,
+    )
+    derived = context["deuda_neta_derivada"]
+    assert derived["signo"] == "deuda_neta_positiva"
+    assert derived["deuda_neta_positiva"] == snapshot.dcf.assumptions.net_debt_used
+    assert "deuda_neta_positiva" in json.dumps(context, ensure_ascii=False)
+
+    bundle = json.loads(
+        (FIXTURES / "equity_us_complete.json").read_text(encoding="utf-8")
+    )
+    bundle["fundamentals"]["net_debt"] = -150.0
+    negative_snapshot = build_snapshot(bundle)
+    assert negative_snapshot.dcf is not None
+    assert negative_snapshot.dcf.assumptions is not None
+    assert negative_snapshot.dcf.assumptions.net_debt_used == -150.0
+    negative_context = prompts.build_base_context(
+        ticker="EXUS",
+        target_weight_pct=10.0,
+        thesis_notes="Tesis",
+        snapshot=negative_snapshot,
+    )
+    negative_derived = negative_context["deuda_neta_derivada"]
+    assert negative_derived["signo"] == "caja_neta_positiva"
+    assert negative_derived["caja_neta_positiva"] == 150.0
+    assert "MÁS efectivo que deuda" in negative_derived["linea"]
+    assert "NO escribir 'caja neta negativa'" in negative_derived["linea"]
+
+
+def test_etf_accumulation_prompt_warns_against_zero_yield_red_flag() -> None:
+    bundle = json.loads(
+        (FIXTURES / "etf_sample.json").read_text(encoding="utf-8")
+    )
+    snapshot = build_snapshot(bundle)
+    assert snapshot.etf_metrics is not None
+    assert snapshot.etf_metrics.yield_pct == 0.0
+    context = prompts.build_base_context(
+        ticker="CSPX.L",
+        target_weight_pct=25.0,
+        thesis_notes="ETF UCITS de acumulación (Acc) a largo plazo",
+        snapshot=snapshot,
+    )
+    assert prompts.is_accumulating_etf(context) is True
+    user_prompt = prompts.build_fundamental_user_prompt(
+        context, asset_type="etf"
+    )
+    assert "ETF de ACUMULACIÓN detectado" in user_prompt
+    assert "PROHIBIDO señalar yield 0%" in user_prompt
+    assert "beta" in user_prompt
+    assert "market_cap" in user_prompt
+    assert "shares_outstanding" in user_prompt
+
+
+def test_prompts_include_mobile_snake_case_and_spanish_percentage_rules() -> None:
+    rules = prompts.ANTI_HALLUCINATION_RULES
+    assert "nombres internos de campos en snake_case" in rules
+    for example in (
+        "fcf_yield_pct",
+        "yield_pct",
+        "top_holdings",
+        "net_debt_used",
+        "operating_income_fy_latest",
+    ):
+        assert example in rules
+    assert "resumen, bullets o watchpoints" in rules
+    assert "siempre español natural" in rules
+    assert "Alertas / faltantes generada por Python" in rules
+    assert "coma decimal española" in rules
+    assert "máximo 2 decimales" in rules
+    assert "todos los tipos de activo, incluidos ETFs" in rules
+    assert "8,15 %" in rules
+    assert "5,82 %" in rules
+    assert "nunca 8.1505%" in rules
+
+    system_prompts = [
+        prompts.NEWS_TRIAGE_SYSTEM_PROMPT,
+        prompts.FUNDAMENTAL_EQUITY_SYSTEM_PROMPT,
+        prompts.FUNDAMENTAL_ETF_SYSTEM_PROMPT,
+        prompts.BULL_SYSTEM_PROMPT,
+        prompts.BEAR_SYSTEM_PROMPT,
+        prompts.MANAGER_SYSTEM_PROMPT,
+    ]
+    for system_prompt in system_prompts:
+        assert "snake_case" in system_prompt
+        assert "fcf_yield_pct" in system_prompt
+        assert "top_holdings" in system_prompt
+        assert "coma decimal española" in system_prompt
+        assert "máximo 2 decimales" in system_prompt
+        assert "incluidos ETFs" in system_prompt
+        assert "8,15 %" in system_prompt
+        assert "nunca 8.1505%" in system_prompt
+        assert "inversi\u00b4n" not in system_prompt
+
+    for public_text in (
+        prompts.ANTI_HALLUCINATION_RULES,
+        prompts.NEWS_TRIAGE_SYSTEM_PROMPT,
+        prompts.FUNDAMENTAL_EQUITY_SYSTEM_PROMPT,
+        prompts.FUNDAMENTAL_ETF_SYSTEM_PROMPT,
+        prompts.BULL_SYSTEM_PROMPT,
+        prompts.BEAR_SYSTEM_PROMPT,
+        prompts.MANAGER_SYSTEM_PROMPT,
+        prompts.fundamental_system_prompt("etf"),
+        prompts.fundamental_system_prompt("equity_us"),
+    ):
+        assert "inversi\u00b4n" not in public_text

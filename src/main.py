@@ -26,12 +26,13 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from src.agents.graph import run_committee
-from src.agents.llm_client import LLMClient
+from src.agents.llm_client import LLMClient, LLMRouter
 from src.agents.schemas import CommitteeReport
 from src.config import (
     PortfolioConfig,
     PositionConfig,
     Settings,
+    load_models_config,
     load_portfolio_config,
     load_settings,
 )
@@ -41,6 +42,7 @@ from src.notify.formatter import (
     NA_VALUE,
     TELEGRAM_MAX_MESSAGE_LENGTH,
     escape_html,
+    format_spanish_decimal,
     split_html_message,
 )
 from src.notify.telegram import TelegramClient, TelegramError
@@ -51,6 +53,7 @@ from src.utils import configure_logging, redact_secrets
 logger = logging.getLogger(__name__)
 
 DEFAULT_CONFIG_PATH = Path("config/portfolio.local.yaml")
+DEFAULT_MODELS_CONFIG_PATH = Path("config/models.yaml")
 DEFAULT_CADENCE = "weekly"
 DEFAULT_MIN_LLM_INTERVAL = 4.0
 DEFAULT_MEMORY_DIR = Path("memory")
@@ -113,6 +116,25 @@ def build_parser() -> argparse.ArgumentParser:
         choices=(1, 2),
         default=None,
         help="Override opcional de rondas de debate (1 o 2).",
+    )
+    parser.add_argument(
+        "--models-config",
+        type=Path,
+        default=DEFAULT_MODELS_CONFIG_PATH,
+        help=(
+            "Ruta de config/models.yaml con enrutamiento de modelos por rol "
+            "(default: config/models.yaml si existe)."
+        ),
+    )
+    parser.add_argument(
+        "--single-model",
+        "--ignore-models-yaml",
+        dest="single_model",
+        action="store_true",
+        help=(
+            "Ignora config/models.yaml y usa la cadena LLM legacy única "
+            "(solo pruebas rápidas)."
+        ),
     )
     parser.add_argument(
         "--min-llm-interval",
@@ -278,15 +300,7 @@ def _report_summary_line(report: CommitteeReport) -> str:
 
 
 def _format_decimal(value: Any, decimals: int = 2) -> str:
-    if value is None or isinstance(value, bool):
-        return NA_VALUE
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return NA_VALUE
-    if not math.isfinite(number):
-        return NA_VALUE
-    return f"{number:.{decimals}f}"
+    return format_spanish_decimal(value, decimals)
 
 
 def _format_amount(value: Any, currency: Any, decimals: int = 2) -> str:
@@ -295,6 +309,30 @@ def _format_amount(value: Any, currency: Any, decimals: int = 2) -> str:
         return NA_VALUE
     ccy = str(currency).strip() if currency is not None else ""
     return f"{text} {ccy}" if ccy else text
+
+
+def _format_compact_amount(value: Any, currency: Any) -> str:
+    """Formatea magnitudes grandes en ``mil M`` o ``M`` con coma española."""
+
+    if value is None or isinstance(value, bool):
+        return NA_VALUE
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return NA_VALUE
+    if not math.isfinite(number):
+        return NA_VALUE
+    magnitude = abs(number)
+    ccy = str(currency).strip() if currency is not None else ""
+    if magnitude >= 1_000_000_000:
+        text = _format_decimal(magnitude / 1_000_000_000, 2)
+        compact = f"{text} mil M"
+    elif magnitude >= 1_000_000:
+        text = _format_decimal(magnitude / 1_000_000, 2)
+        compact = f"{text} M"
+    else:
+        return _format_amount(magnitude, ccy)
+    return f"{compact} {ccy}" if ccy else compact
 
 
 def _format_pct(value: Any, decimals: int = 2) -> str:
@@ -380,6 +418,34 @@ def _format_telegram_report_messages(
             f"• <b>Yield</b>: {escape_html(_format_pct(yield_pct))}"
         )
     else:
+        net_debt_assumptions = (
+            dcf.assumptions if dcf is not None else None
+        )
+        net_debt_used = (
+            net_debt_assumptions.net_debt_used
+            if net_debt_assumptions is not None
+            else None
+        )
+        if net_debt_used is not None:
+            try:
+                net_debt_number = float(net_debt_used)
+            except (TypeError, ValueError):
+                net_debt_number = None
+            if (
+                net_debt_number is not None
+                and math.isfinite(net_debt_number)
+                and net_debt_number != 0
+            ):
+                if net_debt_number < 0:
+                    net_debt_label = "Caja neta"
+                    net_debt_amount = abs(net_debt_number)
+                else:
+                    net_debt_label = "Deuda neta"
+                    net_debt_amount = net_debt_number
+                lines.append(
+                    f"• <b>{net_debt_label}</b>: "
+                    f"{escape_html(_format_compact_amount(net_debt_amount, dcf_currency))}"
+                )
         lines.append(
             "• <b>Periodo financiero</b>: "
             f"{escape_html(_format_financials_period(snapshot.metadata))}"
@@ -462,13 +528,10 @@ def _format_telegram_report_messages(
         if report.models_used
         else NA_VALUE
     )
-    lines.extend(
-        [
-            "",
-            f"• <b>LLM</b>: llm_calls={report.llm_calls} | "
-            f"proveedores={escape_html(providers)} | "
-            f"modelos={escape_html(models)}",
-        ]
+    lines.append(
+        f"• <b>LLM</b>: llm_calls={report.llm_calls} | "
+        f"proveedores={escape_html(providers)} | "
+        f"modelos={escape_html(models)}"
     )
 
     rendered = "\n".join(lines).strip()
@@ -594,11 +657,49 @@ def main(argv: Sequence[str] | None = None) -> int:
     reports: list[CommitteeReport] = []
     processed = 0
     llm_client: LLMClient | None = None
+    llm_router: LLMRouter | None = None
+    node_roles: dict[str, str] | None = None
     if not args.skip_llm:
-        llm_client = LLMClient(
-            settings=settings,
-            min_interval_seconds=float(args.min_llm_interval),
+        models_path = (
+            Path(args.models_config)
+            if args.models_config is not None
+            else DEFAULT_MODELS_CONFIG_PATH
         )
+        if not args.single_model and models_path.is_file():
+            try:
+                models_config = load_models_config(models_path)
+                llm_router = LLMRouter.from_settings(
+                    settings,
+                    models_config,
+                    min_interval_seconds=float(args.min_llm_interval),
+                )
+                node_roles = dict(models_config.node_roles)
+            except Exception as exc:
+                error_text = _safe_error(exc, settings)
+                print(
+                    redact_secrets(
+                        f"Error de configuración LLM: {error_text}",
+                        settings.secret_values(),
+                    ),
+                    file=sys.stderr,
+                )
+                return 2
+        else:
+            if args.single_model and models_path.is_file():
+                logger.warning(
+                    "Modo --single-model: se ignora %s y se usa la cadena "
+                    "LLM legacy (LLMClient).",
+                    models_path,
+                )
+            elif not models_path.is_file():
+                logger.warning(
+                    "No se encontró %s; se usa la cadena LLM legacy (LLMClient).",
+                    models_path,
+                )
+            llm_client = LLMClient(
+                settings=settings,
+                min_interval_seconds=float(args.min_llm_interval),
+            )
 
     try:
         for position in selected:
@@ -615,6 +716,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     snapshot,
                     cadence=args.cadence,
                     llm_client=llm_client,
+                    llm_router=llm_router,
+                    node_roles=node_roles,
                     memory_store=memory_store,
                     ticker=position.ticker,
                     target_weight_pct=position.target_weight_pct,
@@ -685,6 +788,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         error_text,
                     )
     finally:
+        if llm_router is not None:
+            llm_router.close()
         if llm_client is not None:
             llm_client.close()
 
@@ -705,6 +810,7 @@ __all__ = [
     "DEFAULT_CONFIG_PATH",
     "DEFAULT_MEMORY_DIR",
     "DEFAULT_MIN_LLM_INTERVAL",
+    "DEFAULT_MODELS_CONFIG_PATH",
     "build_parser",
     "main",
 ]

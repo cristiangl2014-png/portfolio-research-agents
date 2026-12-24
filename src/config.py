@@ -66,6 +66,64 @@ class LLMProviderConfig(BaseModel):
         return str(value).strip()
 
 
+class ModelRoute(BaseModel):
+    """Entrada ordenada de proveedor + modelo para un rol LLM."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    provider: Literal["gemini", "groq", "openrouter"]
+    model: str
+
+    @field_validator("model", mode="before")
+    @classmethod
+    def _non_empty_model(cls, value: Any) -> str:
+        if value is None:
+            raise ValueError("model no puede estar vacío")
+        text = str(value).strip()
+        if not text:
+            raise ValueError("model no puede estar vacío")
+        return text
+
+
+class ModelsConfig(BaseModel):
+    """Mapa de roles LLM y nodos del comité (``config/models.yaml``)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    roles: dict[str, list[ModelRoute]]
+    node_roles: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("roles")
+    @classmethod
+    def _validate_roles(cls, value: dict[str, list[ModelRoute]]) -> dict[str, list[ModelRoute]]:
+        if not value:
+            raise ValueError("roles no puede estar vacío")
+        for role, routes in value.items():
+            if not str(role).strip():
+                raise ValueError("El nombre de rol no puede estar vacío")
+            if not routes:
+                raise ValueError(f"El rol '{role}' debe definir al menos una ruta")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_node_roles(self) -> ModelsConfig:
+        for node, role in self.node_roles.items():
+            if not str(node).strip():
+                raise ValueError("El nombre de nodo no puede estar vacío")
+            if role not in self.roles:
+                raise ValueError(
+                    f"node_roles['{node}'] referencia un rol inexistente: '{role}'"
+                )
+        return self
+
+
+class ModelConfigError(ValueError):
+    """Error de configuración de roles/modelos LLM."""
+
+
+DEFAULT_MODELS_CONFIG_PATH = Path("config/models.yaml")
+
+
 class Settings(BaseModel):
     """Credenciales y parámetros leídos de variables de entorno.
 
@@ -245,12 +303,125 @@ class Settings(BaseModel):
     def available_llm_provider_names(self) -> list[str]:
         return [provider.name for provider in self.configured_llm_providers()]
 
+    def api_key_for_llm_provider(self, provider: str) -> str:
+        """Devuelve la API key configurada para un proveedor (cadena vacía si falta)."""
+
+        field_name = _LLM_PROVIDER_SECRET_FIELDS.get(provider)
+        if field_name is None:
+            raise ModelConfigError(f"Proveedor LLM no soportado: '{provider}'")
+        return getattr(self, field_name).get_secret_value().strip()
+
+    def resolve_role_providers(
+        self,
+        models_config: ModelsConfig,
+        role: str,
+    ) -> list[LLMProviderConfig]:
+        """Resuelve un rol del YAML usando solo proveedores con API key."""
+
+        return resolve_role_providers(self, models_config, role)
+
+    def resolve_all_role_providers(
+        self,
+        models_config: ModelsConfig,
+    ) -> dict[str, list[LLMProviderConfig]]:
+        """Resuelve todos los roles del YAML (manda el YAML frente a *_MODEL)."""
+
+        return {
+            role: self.resolve_role_providers(models_config, role)
+            for role in models_config.roles
+        }
+
 
 _LLM_PROVIDER_SPECS: tuple[tuple[Literal["gemini", "groq", "openrouter"], str, str], ...] = (
     ("gemini", "gemini_api_key", "gemini_model"),
     ("groq", "groq_api_key", "groq_model"),
     ("openrouter", "openrouter_api_key", "openrouter_model"),
 )
+
+_LLM_PROVIDER_SECRET_FIELDS: dict[str, str] = {
+    "gemini": "gemini_api_key",
+    "groq": "groq_api_key",
+    "openrouter": "openrouter_api_key",
+}
+
+
+def resolve_role_providers(
+    settings: Settings,
+    models_config: ModelsConfig,
+    role: str,
+) -> list[LLMProviderConfig]:
+    """Construye la cadena secuencial de un rol desde ``ModelsConfig``.
+
+    Solo los modelos del YAML alimentan la cadena (los ``*_MODEL`` legacy no
+    se mezclan). Cada ruta cuyo proveedor carezca de API key se omite con un
+    warning limpio; si el rol queda vacío se lanza un error claro.
+    """
+
+    if role not in models_config.roles:
+        available = ", ".join(sorted(models_config.roles))
+        raise ModelConfigError(
+            f"Rol LLM desconocido: '{role}'. Roles disponibles: {available or 'N/A'}."
+        )
+    resolved: list[LLMProviderConfig] = []
+    for route in models_config.roles[role]:
+        api_key = settings.api_key_for_llm_provider(route.provider)
+        if not api_key:
+            logger.warning(
+                "Proveedor LLM '%s' omitido del rol '%s': falta API key "
+                "configurada para el modelo '%s'.",
+                route.provider,
+                role,
+                route.model,
+            )
+            continue
+        resolved.append(
+            LLMProviderConfig(
+                name=route.provider,
+                api_key=SecretStr(api_key),
+                model=route.model,
+            )
+        )
+    if not resolved:
+        raise ModelConfigError(
+            f"El rol LLM '{role}' quedó sin proveedores disponibles: "
+            "ninguna de sus rutas configuradas en models.yaml tiene API key "
+            "definida en el entorno."
+        )
+    return resolved
+
+
+def load_role_provider_chains(
+    settings: Settings,
+    path: Path | str = DEFAULT_MODELS_CONFIG_PATH,
+) -> dict[str, list[LLMProviderConfig]] | None:
+    """Carga cadenas por rol si existe el YAML; ``None`` si no existe (legacy)."""
+
+    config_path = Path(path)
+    if not config_path.is_file():
+        return None
+    return settings.resolve_all_role_providers(load_models_config(config_path))
+
+
+def parse_models_yaml(text: str) -> ModelsConfig:
+    """Valida texto YAML de enrutamiento de modelos LLM."""
+
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"YAML de modelos inválido: {exc}") from exc
+    if not isinstance(data, Mapping):
+        raise ValueError("La configuración YAML de modelos debe ser un mapeo.")
+    return ModelsConfig.model_validate(data)
+
+
+def load_models_config(
+    path: Path | str = DEFAULT_MODELS_CONFIG_PATH,
+) -> ModelsConfig:
+    """Lee y valida ``config/models.yaml`` (UTF-8)."""
+
+    config_path = Path(path)
+    text = config_path.read_text(encoding="utf-8")
+    return parse_models_yaml(text)
 
 
 def load_settings(
@@ -413,8 +584,12 @@ def load_portfolio_text(text: str) -> PortfolioConfig:
 __all__ = [
     "AlertsConfig",
     "CadenceConfig",
+    "DEFAULT_MODELS_CONFIG_PATH",
     "DailyCadence",
     "LLMProviderConfig",
+    "ModelConfigError",
+    "ModelRoute",
+    "ModelsConfig",
     "PortfolioConfig",
     "PortfolioMeta",
     "PositionConfig",
@@ -424,8 +599,12 @@ __all__ = [
     "WEIGHT_TOTAL_MAX_PCT",
     "WEIGHT_TOTAL_TARGET_PCT",
     "WeeklyCadence",
+    "load_models_config",
     "load_portfolio_config",
     "load_portfolio_text",
+    "load_role_provider_chains",
     "load_settings",
+    "parse_models_yaml",
     "parse_portfolio_yaml",
+    "resolve_role_providers",
 ]
