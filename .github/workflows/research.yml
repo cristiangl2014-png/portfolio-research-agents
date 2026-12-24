@@ -1,0 +1,156 @@
+name: Research Pipeline
+
+"on":
+  schedule:
+    # L-V 21:30 UTC = 22:30 CET en invierno; en verano (CEST) se ejecuta a las 23:30 (desfase de 1h asumido).
+    - cron: "30 21 * * 1-5"
+    # Domingo 18:00 UTC = 19:00 CET en invierno; en verano (CEST) se ejecuta a las 20:00 (desfase de 1h asumido).
+    - cron: "0 18 * * 0"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Modo de ejecución"
+        type: choice
+        options:
+          - daily
+          - weekly
+          - scout
+          - weekly_and_scout
+        default: daily
+      dry_run:
+        description: "Ejecutar sin enviar Telegram ni commitear memoria"
+        type: boolean
+        default: true
+      tickers:
+        description: "Tickers opcionales separados por coma"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: research-pipeline
+  cancel-in-progress: false
+
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install package
+        run: python -m pip install -e .
+
+      - name: Materialize portfolio config
+        env:
+          PORTFOLIO_YAML: ${{ secrets.PORTFOLIO_YAML }}
+        run: |
+          if [ -z "$PORTFOLIO_YAML" ]; then
+            echo "ERROR: Repository secret PORTFOLIO_YAML is missing or empty." >&2
+            exit 1
+          fi
+          mkdir -p config
+          install -m 600 /dev/null config/portfolio.local.yaml
+          printf '%s\n' "$PORTFOLIO_YAML" > config/portfolio.local.yaml
+          chmod 600 config/portfolio.local.yaml
+
+      - name: Resolve run options
+        id: options
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_TICKERS: ${{ inputs.tickers }}
+        run: |
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            if [ "$SCHEDULE" = "0 18 * * 0" ]; then
+              MODE="weekly_and_scout"
+            else
+              MODE="daily"
+            fi
+            DRY_RUN="false"
+          else
+            MODE="${INPUT_MODE:-daily}"
+            DRY_RUN="${INPUT_DRY_RUN:-true}"
+          fi
+          echo "mode=$MODE" >> "$GITHUB_OUTPUT"
+          echo "dry_run=$DRY_RUN" >> "$GITHUB_OUTPUT"
+          printf '%s' "$INPUT_TICKERS" > /tmp/research-tickers.txt
+
+      - name: Run research pipeline
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          MODE="${{ steps.options.outputs.mode }}"
+          DRY_RUN="${{ steps.options.outputs.dry_run }}"
+          INPUT_TICKERS="$(cat /tmp/research-tickers.txt)"
+          COMMON=(--config config/portfolio.local.yaml --min-llm-interval 5.0)
+          if [ "$DRY_RUN" = "true" ]; then
+            COMMON+=(--dry-run)
+          fi
+          if [ -n "$INPUT_TICKERS" ]; then
+            TICKER_ARGS=(--tickers "$INPUT_TICKERS")
+          else
+            TICKER_ARGS=()
+          fi
+          run_portfolio() {
+            local cadence="$1"
+            python -m src.main "${COMMON[@]}" --cadence "$cadence" --debate-rounds 1 "${TICKER_ARGS[@]}"
+          }
+          run_scout() {
+            python -m src.main --mode scout --watchlist config/watchlist.yaml "${COMMON[@]}" "${TICKER_ARGS[@]}"
+          }
+          case "$MODE" in
+            daily)
+              run_portfolio daily
+              ;;
+            weekly)
+              run_portfolio weekly
+              ;;
+            scout)
+              run_scout
+              ;;
+            weekly_and_scout)
+              run_portfolio weekly
+              run_scout
+              ;;
+            *)
+              echo "ERROR: unsupported mode '$MODE'" >&2
+              exit 2
+              ;;
+          esac
+
+      - name: Remove local portfolio config
+        if: always()
+        run: rm -f config/portfolio.local.yaml
+
+      - name: Commit memory changes
+        if: steps.options.outputs.dry_run == 'false'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ ! -d memory ]; then
+            echo "No memory directory; nothing to commit."
+            exit 0
+          fi
+          git add -- memory
+          git diff --cached --quiet || {
+            git commit -m "chore(memory): update research memory [skip ci]"
+            git push
+          }
