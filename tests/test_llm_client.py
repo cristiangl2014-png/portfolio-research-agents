@@ -10,8 +10,10 @@ from pydantic import BaseModel
 from src.agents.llm_client import (
     LLMAllProvidersError,
     LLMClient,
+    LLMConfigError,
     LLMProviderError,
     LLMResponse,
+    LLMRouter,
 )
 from src.config import LLMProviderConfig
 
@@ -585,3 +587,156 @@ def test_transient_per_minute_429_still_retries_and_recovers() -> None:
     assert response.text == "recuperado"
     assert calls == 2
     assert sleeps == [1.0]
+
+
+def test_llm_router_selects_bulk_vs_critical_pool_and_node_mapping() -> None:
+    seen_models: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "generativelanguage.googleapis.com":
+            model = request.url.path.split("/models/", 1)[1].split(":generateContent", 1)[0]
+            seen_models.append(model)
+            return httpx.Response(200, json=_gemini_body(f"ok {model}"))
+        payload = json.loads(request.content)
+        seen_models.append(payload["model"])
+        return httpx.Response(200, json=_openai_body(f"ok {payload['model']}"))
+
+    router = LLMRouter(
+        {
+            "bulk": [_provider("gemini", "bulk-model-a", GEMINI_KEY)],
+            "critical": [
+                _provider("gemini", "critical-model-a", GEMINI_KEY),
+                _provider("groq", "critical-model-b", GROQ_KEY),
+            ],
+        },
+        node_roles={
+            "triage_news": "bulk",
+            "fundamental_analyst": "bulk",
+            "debate_bull": "bulk",
+            "debate_bear": "critical",
+            "manager": "critical",
+        },
+        max_retries=0,
+        jitter=0.0,
+        sleeper=lambda _: None,
+        transport=httpx.MockTransport(handler),
+    )
+    assert router.for_role("bulk").generate_text("s", "u").model == "bulk-model-a"
+    assert router.for_role("critical").generate_text("s", "u").model == "critical-model-a"
+    assert router.for_node("debate_bear")._providers[0].model == "critical-model-a"
+    assert router.for_node("manager")._providers[0].model == "critical-model-a"
+    assert router.for_node("triage_news")._providers[0].model == "bulk-model-a"
+    assert seen_models == ["bulk-model-a", "critical-model-a"]
+    assert router.for_role("bulk")._client is router.for_role("critical")._client
+    for secret in (GEMINI_KEY, GROQ_KEY):
+        assert secret not in repr(router)
+        assert secret not in str(router)
+    with pytest.raises(LLMConfigError):
+        router.for_role("inexistente")
+    router.close()
+
+
+def test_llm_router_shares_global_min_interval_across_roles() -> None:
+    sleeps: list[float] = []
+    now = [100.0]
+    requests: list[str] = []
+
+    def clock() -> float:
+        return now[0]
+
+    def sleeper(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "generativelanguage.googleapis.com":
+            requests.append("bulk")
+            return httpx.Response(200, json=_gemini_body("bulk ok"))
+        requests.append("critical")
+        return httpx.Response(200, json=_openai_body("critical ok"))
+
+    router = LLMRouter(
+        {
+            "bulk": [_provider("gemini", "bulk-model", GEMINI_KEY)],
+            "critical": [_provider("groq", "critical-model", GROQ_KEY)],
+        },
+        max_retries=0,
+        jitter=0.0,
+        min_interval_seconds=2.5,
+        sleeper=sleeper,
+        clock=clock,
+        transport=httpx.MockTransport(handler),
+    )
+
+    assert router.for_role("bulk").generate_text("s", "u").text == "bulk ok"
+    assert sleeps == []
+    # Al cambiar de rol el intervalo global compartido sigue aplicándose.
+    assert router.for_role("critical").generate_text("s", "u").text == "critical ok"
+    assert sleeps == [2.5]
+    assert router.for_role("bulk").generate_text("s", "u").text == "bulk ok"
+    assert sleeps == [2.5, 2.5]
+    assert requests == ["bulk", "critical", "bulk"]
+    router.close()
+
+
+def test_llm_router_daily_quota_fast_fails_inside_multi_model_gemini_pool() -> None:
+    models_seen: list[str] = []
+    sleeps: list[float] = []
+    daily_quota_body = {
+        "error": {
+            "code": 429,
+            "message": "Resource exhausted",
+            "details": [
+                {
+                    "violations": [
+                        {
+                            "quotaId": (
+                                "GenerateRequestsPerDayPerProjectPerModel-"
+                                "FreeTier"
+                            )
+                        }
+                    ]
+                }
+            ],
+        }
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "generativelanguage.googleapis.com":
+            model = request.url.path.split("/models/", 1)[1].split(":generateContent", 1)[0]
+            models_seen.append(model)
+            return httpx.Response(
+                429,
+                headers={"Retry-After": "30"},
+                json=daily_quota_body,
+            )
+        payload = json.loads(request.content)
+        models_seen.append(payload["model"])
+        return httpx.Response(200, json=_openai_body("ok groq"))
+
+    router = LLMRouter(
+        {
+            "critical": [
+                _provider("gemini", "gemini-4-hydrogen", GEMINI_KEY),
+                _provider("gemini", "gemini-3.8-flash", GEMINI_KEY),
+                _provider("groq", "openai/gpt-oss-120b", GROQ_KEY),
+            ],
+        },
+        max_retries=3,
+        backoff_base=0.5,
+        backoff_factor=2.0,
+        jitter=0.0,
+        sleeper=sleeps.append,
+        transport=httpx.MockTransport(handler),
+    )
+    response = router.for_role("critical").generate_text("sys", "usr")
+
+    assert response.provider == "groq"
+    assert response.text == "ok groq"
+    assert models_seen == [
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "openai/gpt-oss-120b",
+    ]
+    assert sleeps == []
+    router.close()

@@ -17,6 +17,7 @@ proveedores (``LLMAllProvidersError``), el grafo no crashea: devuelve un
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -24,6 +25,7 @@ from langgraph.graph import END, START, StateGraph
 from src.agents.llm_client import (
     LLMAllProvidersError,
     LLMClient,
+    LLMConfigError,
     LLMError,
     LLMResponse,
 )
@@ -54,11 +56,22 @@ from src.quant.schemas import TickerSnapshot
 from src.utils import redact_secrets
 
 DEFAULT_MAX_TOKENS = 3000
+DEFAULT_CRITICAL_MAX_TOKENS = 8192
+DEFAULT_BULK_MAX_TOKENS = 3000
+CRITICAL_TOKEN_NODES = frozenset({"debate_bear", "manager"})
 DEFAULT_DEBATE_ROUNDS = 1
 MIN_DEBATE_ROUNDS = 1
 MAX_DEBATE_ROUNDS = 2
 DEFAULT_PRICE_MOVE_ALERT_PCT = 5.0
 DEFAULT_DRAWDOWN_ALERT_PCT = 20.0
+
+DEFAULT_NODE_ROLES: dict[str, str] = {
+    "triage_news": "bulk",
+    "fundamental_analyst": "bulk",
+    "debate_bull": "bulk",
+    "debate_bear": "critical",
+    "manager": "critical",
+}
 
 
 class CommitteeState(TypedDict, total=False):
@@ -426,38 +439,127 @@ def _route_after_bear(state: CommitteeState) -> str:
     return "manager"
 
 
-def build_committee_graph(
-    llm_client: LLMClient | Any,
-    *,
-    max_tokens: int = DEFAULT_MAX_TOKENS,
+def _resolve_node_client(
+    node_name: str,
+    llm_router: Any,
+    node_roles: Mapping[str, str] | None,
 ) -> Any:
-    """Compila el ``StateGraph`` determinista con el cliente LLM inyectado."""
+    role: str | None = None
+    if isinstance(node_roles, Mapping):
+        role = node_roles.get(node_name)
+    router_node_roles = getattr(llm_router, "node_roles", None)
+    if role is None and isinstance(router_node_roles, Mapping):
+        role = router_node_roles.get(node_name)
+    if role is None:
+        role = DEFAULT_NODE_ROLES.get(node_name)
+    if role is None:
+        raise LLMConfigError(
+            f"No hay rol configurado para el nodo '{node_name}'."
+        )
 
-    if not hasattr(llm_client, "generate_json"):
-        raise TypeError("llm_client debe exponer generate_json(...)")
-    if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0:
-        raise ValueError("max_tokens debe ser un entero > 0")
+    if isinstance(llm_router, Mapping):
+        if role in llm_router:
+            return llm_router[role]
+        if node_name in llm_router:
+            return llm_router[node_name]
+        raise LLMConfigError(
+            f"Rol '{role}' no encontrado en el enrutador LLM para '{node_name}'."
+        )
+    for_role = getattr(llm_router, "for_role", None) or getattr(
+        llm_router, "client_for_role", None
+    )
+    if callable(for_role):
+        return for_role(role)
+    for_node = getattr(llm_router, "for_node", None) or getattr(
+        llm_router, "client_for_node", None
+    )
+    if callable(for_node):
+        return for_node(node_name)
+    raise LLMConfigError(
+        "llm_router debe exponer for_role(role) o for_node(node)."
+    )
+
+
+def _validate_max_tokens(name: str, value: int | None) -> None:
+    if value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} debe ser un entero > 0")
+
+
+def build_committee_graph(
+    llm_client: LLMClient | Any | None = None,
+    *,
+    max_tokens: int | None = None,
+    critical_max_tokens: int = DEFAULT_CRITICAL_MAX_TOKENS,
+    bulk_max_tokens: int = DEFAULT_BULK_MAX_TOKENS,
+    llm_router: Any | None = None,
+    node_roles: Mapping[str, str] | None = None,
+) -> Any:
+    """Compila el ``StateGraph`` determinista con cliente o router inyectado."""
+
+    if llm_router is None:
+        if not hasattr(llm_client, "generate_json"):
+            raise TypeError("llm_client debe exponer generate_json(...)")
+    elif not isinstance(llm_router, Mapping):
+        has_router_api = any(
+            callable(getattr(llm_router, attr, None))
+            for attr in ("for_role", "for_node", "client_for_role", "client_for_node")
+        )
+        if not has_router_api:
+            raise TypeError(
+                "llm_router debe exponer for_role(role) o for_node(node)"
+            )
+    _validate_max_tokens("max_tokens", max_tokens)
+    _validate_max_tokens("critical_max_tokens", critical_max_tokens)
+    _validate_max_tokens("bulk_max_tokens", bulk_max_tokens)
+
+    def _tokens_for(node_name: str) -> int:
+        if max_tokens is not None:
+            return max_tokens
+        if node_name in CRITICAL_TOKEN_NODES:
+            return critical_max_tokens
+        return bulk_max_tokens
+
+    def _client_for(node_name: str) -> Any:
+        if llm_router is None:
+            return llm_client
+        return _resolve_node_client(node_name, llm_router, node_roles)
+
+    def _run_node(node_name: str, handler: Any) -> Any:
+        def runner(state: CommitteeState) -> dict[str, Any]:
+            try:
+                client = _client_for(node_name)
+            except Exception as exc:
+                return {
+                    "error": redact_secrets(
+                        f"Error de enrutado LLM en '{node_name}': {exc}"
+                    )
+                }
+            return handler(state, client, _tokens_for(node_name))
+
+        return runner
 
     graph: StateGraph = StateGraph(CommitteeState)
     graph.add_node(
         "triage_news",
-        lambda state: _node_triage_news(state, llm_client, max_tokens),
+        _run_node("triage_news", _node_triage_news),
     )
     graph.add_node(
         "fundamental_analyst",
-        lambda state: _node_fundamental_analyst(state, llm_client, max_tokens),
+        _run_node("fundamental_analyst", _node_fundamental_analyst),
     )
     graph.add_node(
         "debate_bull",
-        lambda state: _node_debate_bull(state, llm_client, max_tokens),
+        _run_node("debate_bull", _node_debate_bull),
     )
     graph.add_node(
         "debate_bear",
-        lambda state: _node_debate_bear(state, llm_client, max_tokens),
+        _run_node("debate_bear", _node_debate_bear),
     )
     graph.add_node(
         "manager",
-        lambda state: _node_manager(state, llm_client, max_tokens),
+        _run_node("manager", _node_manager),
     )
     graph.add_node("finalize_ruido", _node_finalize_ruido)
 
@@ -536,12 +638,16 @@ def run_committee(
     *,
     cadence: Cadence,
     llm_client: LLMClient | Any | None = None,
+    llm_router: Any | None = None,
+    node_roles: Mapping[str, str] | None = None,
     memory_store: MemoryStore | None = None,
     ticker: str | None = None,
     target_weight_pct: float | None = None,
     thesis_notes: str = "",
     debate_rounds: int = DEFAULT_DEBATE_ROUNDS,
-    max_tokens: int = DEFAULT_MAX_TOKENS,
+    max_tokens: int | None = None,
+    critical_max_tokens: int = DEFAULT_CRITICAL_MAX_TOKENS,
+    bulk_max_tokens: int = DEFAULT_BULK_MAX_TOKENS,
     price_move_alert_pct: float = DEFAULT_PRICE_MOVE_ALERT_PCT,
     drawdown_52w_alert_pct: float = DEFAULT_DRAWDOWN_ALERT_PCT,
 ) -> CommitteeReport:
@@ -549,7 +655,7 @@ def run_committee(
 
     if cadence not in ("daily", "weekly", "quarterly"):
         raise ValueError(f"cadence no soportada: {cadence!r}")
-    if llm_client is None:
+    if llm_client is None and llm_router is None:
         llm_client = LLMClient()
 
     resolved_ticker = (ticker or snapshot.metadata.ticker).strip().upper()
@@ -592,16 +698,27 @@ def run_committee(
         "drawdown_52w_alert_pct": float(drawdown_52w_alert_pct),
         "error": None,
     }
-    app = build_committee_graph(llm_client, max_tokens=max_tokens)
+    app = build_committee_graph(
+        llm_client,
+        max_tokens=max_tokens,
+        critical_max_tokens=critical_max_tokens,
+        bulk_max_tokens=bulk_max_tokens,
+        llm_router=llm_router,
+        node_roles=node_roles,
+    )
     final_state: CommitteeState = app.invoke(initial_state)
     return _build_report(snapshot, cadence, final_state)
 
 
 __all__ = [
     "CommitteeState",
+    "CRITICAL_TOKEN_NODES",
+    "DEFAULT_BULK_MAX_TOKENS",
+    "DEFAULT_CRITICAL_MAX_TOKENS",
     "DEFAULT_DEBATE_ROUNDS",
     "DEFAULT_DRAWDOWN_ALERT_PCT",
     "DEFAULT_MAX_TOKENS",
+    "DEFAULT_NODE_ROLES",
     "DEFAULT_PRICE_MOVE_ALERT_PCT",
     "MAX_DEBATE_ROUNDS",
     "MIN_DEBATE_ROUNDS",

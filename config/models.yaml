@@ -1,0 +1,32 @@
+# Enrutamiento de modelos LLM por rol (sin secretos ni API keys).
+# Los proveedores sin API key configurada se omiten con warning limpio.
+roles:
+  bulk:
+    - provider: gemini
+      model: gemini-3.5-flash-lite
+    - provider: gemini
+      model: gemini-3.1-flash-lite
+    - provider: groq
+      model: openai/gpt-oss-120b
+    - provider: openrouter
+      model: z-ai/glm-5.3:free
+  critical:
+    - provider: gemini
+      model: gemini-4-hydrogen
+    - provider: gemini
+      model: gemini-3.8-flash
+    - provider: gemini
+      model: gemini-helium
+    - provider: groq
+      model: openai/gpt-oss-120b
+    - provider: gemini
+      model: gemini-3.5-flash-lite
+    - provider: openrouter
+      model: z-ai/glm-5.3:free
+
+node_roles:
+  triage_news: bulk
+  fundamental_analyst: bulk
+  debate_bull: bulk
+  debate_bear: critical
+  manager: critical

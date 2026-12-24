@@ -55,6 +55,27 @@ def _normalize_for_json(value: Any) -> Any:
     return value
 
 
+def format_spanish_decimal(value: Any, decimals: int = 2) -> str:
+    """Formatea un número finito con separador decimal español (coma).
+
+    Usa punto para miles y coma para decimales (ej. ``460,21`` o
+    ``-67,17``). Valores ausentes/no finitos se renderizan como ``"N/A"``.
+    """
+
+    if value is None or isinstance(value, bool):
+        return NA_VALUE
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return NA_VALUE
+    if not math.isfinite(number):
+        return NA_VALUE
+    if isinstance(decimals, bool) or not isinstance(decimals, int) or decimals < 0:
+        return NA_VALUE
+    raw = f"{number:,.{decimals}f}"
+    return raw.replace(",", "\x00").replace(".", ",").replace("\x00", ".")
+
+
 def format_value(value: Any) -> str:
     """Renderiza un valor para Telegram HTML.
 
@@ -429,6 +450,7 @@ __all__ = [
     "escape_html",
     "format_payload",
     "format_telegram_messages",
+    "format_spanish_decimal",
     "format_value",
     "split_html_message",
     "split_message",

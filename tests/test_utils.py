@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import logging
+import sys
 from pathlib import Path
 
 import pytest
@@ -243,3 +244,26 @@ def test_configure_logging_with_explicit_env_mapping() -> None:
     output = stream.getvalue()
     assert "fmp-secret-DDD-444" not in output
     assert REDACTED in output
+
+
+def test_get_logger_repeated_warning_emits_exactly_once_with_root_handler(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stream = io.StringIO()
+    monkeypatch.setattr(sys, "stderr", stream)
+    root = logging.getLogger()
+    root_handler = logging.StreamHandler(stream)
+    root.addHandler(root_handler)
+    try:
+        first = get_logger("test.redaction.dedup", level=logging.INFO)
+        second = get_logger("test.redaction.dedup", level=logging.INFO)
+        third = get_logger("test.redaction.dedup", level=logging.INFO)
+        assert first is second is third
+        assert first.propagate is False
+        assert len(first.handlers) == 1
+        first.warning("Aviso único de deduplicación")
+        output = stream.getvalue()
+        assert output.count("Aviso único de deduplicación") == 1
+    finally:
+        root.removeHandler(root_handler)
+        root_handler.close()

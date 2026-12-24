@@ -160,6 +160,10 @@ def configure_logging(
 
     logger = logging.getLogger(logger_name)
     logger.setLevel(level)
+    if logger is not logging.getLogger():
+        # Evita duplicar cada registro en el handler raíz cuando el logger
+        # nombrado ya escribe en su propio StreamHandler.
+        logger.propagate = False
 
     if force:
         for handler in list(logger.handlers):

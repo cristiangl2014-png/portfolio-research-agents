@@ -18,14 +18,19 @@ import math
 import random
 import re
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, TypeVar
 from urllib.parse import quote
 
 import httpx
 from pydantic import BaseModel, ConfigDict, SecretStr, ValidationError
 
-from src.config import LLMProviderConfig, Settings, load_settings
+from src.config import (
+    LLMProviderConfig,
+    ModelsConfig,
+    Settings,
+    load_settings,
+)
 from src.utils import get_logger, redact_secrets
 
 DEFAULT_TIMEOUT = 30.0
@@ -153,6 +158,38 @@ def _is_daily_quota_exhausted(body: str) -> bool:
     return _DAILY_QUOTA_LIMIT_ZERO_RE.search(lower) is not None
 
 
+class _RateLimiter:
+    """Estado global de espaciado mínimo entre peticiones LLM secuenciales."""
+
+    def __init__(
+        self,
+        min_interval_seconds: float = 0.0,
+        *,
+        sleeper: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if not math.isfinite(float(min_interval_seconds)):
+            raise ValueError("min_interval_seconds debe ser finito")
+        if min_interval_seconds < 0:
+            raise ValueError("min_interval_seconds debe ser >= 0")
+        self._min_interval_seconds = float(min_interval_seconds)
+        self._sleep = sleeper
+        self._clock = clock
+        self._last_call_at: float | None = None
+
+    @property
+    def min_interval_seconds(self) -> float:
+        return self._min_interval_seconds
+
+    def wait(self) -> None:
+        if self._min_interval_seconds > 0 and self._last_call_at is not None:
+            elapsed = self._clock() - self._last_call_at
+            remaining = self._min_interval_seconds - elapsed
+            if remaining > 0:
+                self._sleep(remaining)
+        self._last_call_at = self._clock()
+
+
 class LLMClient:
     """Cliente síncrono con fallback secuencial Gemini -> Groq -> OpenRouter.
 
@@ -179,6 +216,7 @@ class LLMClient:
         client: httpx.Client | None = None,
         sleeper: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
+        rate_limiter: _RateLimiter | None = None,
     ) -> None:
         if isinstance(timeout, (int, float)) and not isinstance(timeout, bool):
             if not math.isfinite(float(timeout)) or float(timeout) <= 0:
@@ -234,7 +272,15 @@ class LLMClient:
         )
         self._sleep = sleeper
         self._clock = clock
-        self._last_call_at: float | None = None
+        self._rate_limiter = (
+            rate_limiter
+            if rate_limiter is not None
+            else _RateLimiter(
+                self._min_interval_seconds,
+                sleeper=sleeper,
+                clock=clock,
+            )
+        )
         self._logger = get_logger(__name__, secrets=self._secrets)
 
         if client is not None:
@@ -298,12 +344,7 @@ class LLMClient:
         return max(0.0, delay)
 
     def _respect_min_interval(self) -> None:
-        if self._min_interval_seconds > 0 and self._last_call_at is not None:
-            elapsed = self._clock() - self._last_call_at
-            remaining = self._min_interval_seconds - elapsed
-            if remaining > 0:
-                self._sleep(remaining)
-        self._last_call_at = self._clock()
+        self._rate_limiter.wait()
 
     @staticmethod
     def _retry_after_seconds(response: httpx.Response) -> float | None:
@@ -823,6 +864,193 @@ class LLMClient:
             return parsed, repair_response
 
 
+class LLMRouter:
+    """Enrutador ``role -> LLMClient`` con cliente HTTP y rate limit compartidos.
+
+    Cada rol mantiene su propia cadena ordenada de proveedores/modelos, pero
+    todos los clientes comparten el mismo ``httpx.Client``/transporte, el
+    ``sleeper``, el ``clock`` y el estado global de ``min_interval_seconds``
+    para no superar el RPM al saltar entre roles en llamadas consecutivas.
+    """
+
+    def __init__(
+        self,
+        role_providers: Mapping[str, Sequence[LLMProviderConfig]] | None = None,
+        *,
+        settings: Settings | None = None,
+        models_config: ModelsConfig | None = None,
+        node_roles: Mapping[str, str] | None = None,
+        timeout: float | httpx.Timeout = DEFAULT_TIMEOUT,
+        max_retries: int = DEFAULT_MAX_RETRIES,
+        backoff_base: float = DEFAULT_BACKOFF_BASE,
+        backoff_factor: float = DEFAULT_BACKOFF_FACTOR,
+        max_backoff: float = DEFAULT_MAX_BACKOFF,
+        jitter: float = DEFAULT_JITTER,
+        min_interval_seconds: float = 0.0,
+        openrouter_title: str | None = None,
+        transport: httpx.BaseTransport | None = None,
+        client: httpx.Client | None = None,
+        sleeper: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if role_providers is None:
+            if settings is None or models_config is None:
+                raise LLMConfigError(
+                    "LLMRouter requiere role_providers o settings + models_config."
+                )
+            try:
+                role_providers = settings.resolve_all_role_providers(models_config)
+            except ValueError as exc:
+                raise LLMConfigError(str(exc)) from exc
+            if node_roles is None:
+                node_roles = dict(models_config.node_roles)
+        if not isinstance(role_providers, Mapping) or not role_providers:
+            raise LLMConfigError(
+                "LLMRouter necesita al menos un rol con proveedores configurados."
+            )
+        if transport is not None and client is not None:
+            raise ValueError("No se puede inyectar transport y client a la vez")
+
+        self._min_interval_seconds = float(min_interval_seconds)
+        limiter = _RateLimiter(
+            self._min_interval_seconds,
+            sleeper=sleeper,
+            clock=clock,
+        )
+        self._node_roles: dict[str, str] = {
+            str(node): str(role) for node, role in dict(node_roles or {}).items()
+        }
+        self._owns_client = client is None
+        shared_client = (
+            client
+            if client is not None
+            else httpx.Client(timeout=timeout, transport=transport)
+        )
+        clients: dict[str, LLMClient] = {}
+        try:
+            for role, providers in role_providers.items():
+                role_name = str(role).strip()
+                if not role_name:
+                    raise LLMConfigError("El nombre de rol no puede estar vacío.")
+                if not providers:
+                    raise LLMConfigError(
+                        f"El rol LLM '{role_name}' no tiene proveedores configurados."
+                    )
+                clients[role_name] = LLMClient(
+                    providers,
+                    timeout=timeout,
+                    max_retries=max_retries,
+                    backoff_base=backoff_base,
+                    backoff_factor=backoff_factor,
+                    max_backoff=max_backoff,
+                    jitter=jitter,
+                    min_interval_seconds=self._min_interval_seconds,
+                    openrouter_title=openrouter_title,
+                    client=shared_client,
+                    sleeper=sleeper,
+                    clock=clock,
+                    rate_limiter=limiter,
+                )
+        except BaseException:
+            if self._owns_client:
+                shared_client.close()
+            raise
+
+        self._roles: dict[str, LLMClient] = clients
+        self._shared_client = shared_client
+        self._limiter = limiter
+        self._closed = False
+
+    @classmethod
+    def from_settings(
+        cls,
+        settings: Settings,
+        models_config: ModelsConfig,
+        *,
+        node_roles: Mapping[str, str] | None = None,
+        **kwargs: Any,
+    ) -> LLMRouter:
+        """Construye un router desde ``Settings`` + ``ModelsConfig`` (YAML)."""
+
+        try:
+            role_providers = settings.resolve_all_role_providers(models_config)
+        except ValueError as exc:
+            raise LLMConfigError(str(exc)) from exc
+        return cls(
+            role_providers,
+            node_roles=(
+                dict(models_config.node_roles)
+                if node_roles is None
+                else node_roles
+            ),
+            **kwargs,
+        )
+
+    @property
+    def role_names(self) -> list[str]:
+        return list(self._roles)
+
+    @property
+    def roles(self) -> dict[str, LLMClient]:
+        return dict(self._roles)
+
+    @property
+    def node_roles(self) -> dict[str, str]:
+        return dict(self._node_roles)
+
+    def __repr__(self) -> str:
+        roles = ", ".join(
+            f"{role}=["
+            + ", ".join(
+                f"{provider.name}:{provider.model}"
+                for provider in client._providers
+            )
+            + "]"
+            for role, client in self._roles.items()
+        )
+        return (
+            f"LLMRouter(roles={{{roles}}}, node_roles={self._node_roles!r}, "
+            f"min_interval_seconds={self._min_interval_seconds})"
+        )
+
+    __str__ = __repr__
+
+    def for_role(self, role: str) -> LLMClient:
+        try:
+            return self._roles[role]
+        except KeyError:
+            available = ", ".join(sorted(self._roles))
+            raise LLMConfigError(
+                f"Rol LLM no configurado en LLMRouter: '{role}'. "
+                f"Roles disponibles: {available or 'N/A'}."
+            ) from None
+
+    client_for_role = for_role
+
+    def for_node(self, node: str) -> LLMClient:
+        role = self._node_roles.get(node)
+        if role is None:
+            raise LLMConfigError(
+                f"Nodo '{node}' sin rol asignado en LLMRouter.node_roles."
+            )
+        return self.for_role(role)
+
+    client_for_node = for_node
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._owns_client:
+            self._shared_client.close()
+
+    def __enter__(self) -> LLMRouter:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+
 __all__ = [
     "DEFAULT_BACKOFF_BASE",
     "DEFAULT_BACKOFF_FACTOR",
@@ -838,5 +1066,6 @@ __all__ = [
     "LLMError",
     "LLMProviderError",
     "LLMResponse",
+    "LLMRouter",
     "OPENROUTER_CHAT_COMPLETIONS_URL",
 ]

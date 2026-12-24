@@ -8,6 +8,8 @@ prohibido calcular ratios/múltiplos/márgenes/DCF, prohibido imputar ceros a
 from __future__ import annotations
 
 import json
+import math
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -22,6 +24,13 @@ REGLAS OBLIGATORIAS ANTI-ALUCINACIÓN (Capa 0):
 7. Unidades en español: PROHIBIDO usar "MM" para miles de millones (billions). Usa siempre "mil M" o "B" (ej.: 331839000000 = 331,84 mil M USD, nunca 331.839 MM USD). Mantén siempre el orden de magnitud exacto del JSON.
 8. Memoria: si no hay evaluaciones previas registradas, escribe literalmente "Sin evaluaciones previas registradas." sin añadir "=> N/A" ni sufijos inventados.
 9. Concisión para móvil: máximo 5 bullets en key_bull_points y key_bear_points, máximo 4 en next_watchpoints; frases directas.
+10. Signo de caja/deuda neta: usa la línea derivada de Capa 0 sobre dcf.assumptions.net_debt_used. Si el signo es "caja_neta_positiva" (net_debt_used < 0), la empresa tiene MÁS efectivo que deuda (NO escribir 'caja neta negativa') y el monto positivo es abs(net_debt_used). Si el signo es "deuda_neta_positiva" (net_debt_used > 0), la empresa tiene más deuda que efectivo. PROHIBIDO invertir el signo.
+11. No asumas que debt_used equivale a lease_liabilities: PROHIBIDO etiquetar debt_used como "lease liabilities" o "arrendamientos" salvo que el JSON lo indique explícitamente.
+12. upside_pct y margin_of_safety_pct son métricas distintas (potencial respecto al precio actual frente a margen de seguridad sobre el valor intrínseco): PROHIBIDO mezclarlas o intercambiar el porcentaje.
+13. En ETFs: si es un ETF UCITS de acumulación (o dividend_yield == 0 junto con texto/nombre/tesis de acumulación), PROHIBIDO señalar yield 0% como riesgo o red flag. La ausencia de beta, market_cap o shares_outstanding (métricas de acción) NO es una carencia crítica ni un riesgo en ETFs.
+14. Redacción móvil: PROHIBIDO escribir nombres internos de campos en snake_case (p. ej. fcf_yield_pct, yield_pct, top_holdings, net_debt_used, operating_income_fy_latest) en el resumen, bullets o watchpoints; usa siempre español natural (no afecta a la sección técnica Alertas / faltantes generada por Python).
+15. Formato numérico: usa coma decimal española y máximo 2 decimales en todos los porcentajes de todos los tipos de activo, incluidos ETFs (ej.: 8,15 %, 5,82 %, nunca 8.1505%).
+16. Anti-cruce: target_weight_pct es la asignación personal directa del inversor en su propia cartera; PROHIBIDO vincularlo o atribuirlo a cualquier ETF, fondo o inversor institucional citado en noticias o datos.
 """.strip()
 
 
@@ -69,6 +78,13 @@ missing_fields.
 PROHIBIDO inventar DCF, ratios de deuda societaria, márgenes corporativos o
 valoraciones intrínsecas de empresas para un ETF. Si fundamentals, ratios o
 dcf son null, dilo explícitamente como N/A.
+
+Regla ETF de acumulación: si el ETF es UCITS de acumulación (o tiene
+dividend_yield == 0 junto con texto/nombre/tesis de acumulación), PROHIBIDO
+señalar yield 0% como riesgo o red flag; es el comportamiento normal de un ETF
+de acumulación. PROHIBIDO citar la ausencia de beta, market_cap o
+shares_outstanding (métricas de acción) como carencia o riesgo, incluso en
+"En contra (Bear)" / red_flags.
 
 Devuelve un JSON con exactamente estas claves:
 - "period_summary": resumen del ETF y de la calidad de sus datos.
@@ -165,6 +181,108 @@ def _to_json(payload: Mapping[str, Any]) -> str:
     return json.dumps(_serialize(payload), ensure_ascii=False, indent=2)
 
 
+def _mapping_get(value: Any, key: str) -> Any:
+    if isinstance(value, Mapping):
+        return value.get(key)
+    return None
+
+
+def derive_net_debt_line(snapshot: Any) -> dict[str, Any] | None:
+    """Línea derivada en Python con el signo inequívoco de ``net_debt_used``."""
+
+    data = _serialize(snapshot)
+    dcf = _mapping_get(data, "dcf")
+    assumptions = _mapping_get(dcf, "assumptions")
+    net_debt_raw = _mapping_get(assumptions, "net_debt_used")
+    if net_debt_raw is None or isinstance(net_debt_raw, bool):
+        return None
+    try:
+        net_debt_used = float(net_debt_raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(net_debt_used):
+        return None
+    if net_debt_used < 0:
+        amount = abs(net_debt_used)
+        wording = (
+            "la empresa tiene MÁS efectivo que deuda "
+            "(NO escribir 'caja neta negativa')"
+        )
+        return {
+            "campo": "dcf.assumptions.net_debt_used",
+            "valor": net_debt_used,
+            "signo": "caja_neta_positiva",
+            "caja_neta_positiva": amount,
+            "aclaracion": wording,
+            "linea": (
+                f"net_debt_used={net_debt_used} => "
+                f"caja_neta_positiva={amount} ({wording})"
+            ),
+        }
+    if net_debt_used > 0:
+        wording = "la empresa tiene más deuda que efectivo"
+        return {
+            "campo": "dcf.assumptions.net_debt_used",
+            "valor": net_debt_used,
+            "signo": "deuda_neta_positiva",
+            "deuda_neta_positiva": net_debt_used,
+            "aclaracion": wording,
+            "linea": (
+                f"net_debt_used={net_debt_used} => "
+                f"deuda_neta_positiva={net_debt_used} ({wording})"
+            ),
+        }
+    return None
+
+
+def _collect_strings(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, Mapping):
+        items: list[str] = []
+        for child in value.values():
+            items.extend(_collect_strings(child))
+        return items
+    if isinstance(value, (list, tuple)):
+        items = []
+        for child in value:
+            items.extend(_collect_strings(child))
+        return items
+    return []
+
+
+def _has_zero_yield(value: Any) -> bool:
+    if isinstance(value, Mapping):
+        for key, child in value.items():
+            if key in ("dividend_yield_pct", "yield_pct"):
+                if (
+                    isinstance(child, (int, float))
+                    and not isinstance(child, bool)
+                    and float(child) == 0.0
+                ):
+                    return True
+            if _has_zero_yield(child):
+                return True
+    elif isinstance(value, (list, tuple)):
+        return any(_has_zero_yield(child) for child in value)
+    return False
+
+
+def is_accumulating_etf(context: Mapping[str, Any]) -> bool:
+    """Detecta ETF de acumulación por texto/nombre/tesis y yield 0."""
+
+    serialized = _serialize(context)
+    text = " ".join(_collect_strings(serialized)).lower()
+    mentions_accumulation = (
+        "acumulaci" in text
+        or "accumulat" in text
+        or re.search(r"\bacc\b", text) is not None
+    )
+    if mentions_accumulation:
+        return True
+    return _has_zero_yield(serialized) and "ucits" in text
+
+
 def build_base_context(
     *,
     ticker: str,
@@ -174,12 +292,16 @@ def build_base_context(
 ) -> dict[str, Any]:
     """Contexto mínimo permitido al LLM (sin rutas, tokens ni importes reales)."""
 
-    return {
+    context: dict[str, Any] = {
         "ticker": ticker,
         "target_weight_pct": target_weight_pct,
         "thesis_notes": thesis_notes or "",
         "snapshot": _serialize(snapshot),
     }
+    net_debt_line = derive_net_debt_line(snapshot)
+    if net_debt_line is not None:
+        context["deuda_neta_derivada"] = net_debt_line
+    return context
 
 
 def build_news_triage_user_prompt(context: Mapping[str, Any]) -> str:
@@ -195,12 +317,23 @@ def build_fundamental_user_prompt(
     *,
     asset_type: str | None = None,
 ) -> str:
-    etf_note = (
-        "El activo es un ETF: analiza TER, rendimiento, top_holdings y concentración; "
-        "no inventes DCF ni ratios de deuda societaria.\n"
-        if str(asset_type or "").lower() == "etf"
-        else ""
-    )
+    if str(asset_type or "").lower() == "etf":
+        etf_note = (
+            "El activo es un ETF: analiza TER, rendimiento, top_holdings y "
+            "concentración; no inventes DCF ni ratios de deuda societaria. "
+            "PROHIBIDO citar la ausencia de beta, market_cap o "
+            "shares_outstanding (métricas de acción) como carencia o riesgo, "
+            "incluso en En contra (Bear).\n"
+        )
+        if is_accumulating_etf(context):
+            etf_note += (
+                "ETF de ACUMULACIÓN detectado: PROHIBIDO señalar yield 0% "
+                "como riesgo o red flag; PROHIBIDO citar la ausencia de beta, "
+                "market_cap o shares_outstanding como carencia o riesgo, "
+                "incluso en En contra (Bear).\n"
+            )
+    else:
+        etf_note = ""
     return (
         "Realiza el análisis fundamental del siguiente snapshot de Capa 0.\n"
         f"{etf_note}"
@@ -279,5 +412,7 @@ __all__ = [
     "build_fundamental_user_prompt",
     "build_manager_user_prompt",
     "build_news_triage_user_prompt",
+    "derive_net_debt_line",
     "fundamental_system_prompt",
+    "is_accumulating_etf",
 ]
