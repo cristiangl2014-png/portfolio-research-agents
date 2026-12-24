@@ -235,10 +235,11 @@ def _extract_top_holdings(ticker_obj: Any, limit: int = 10) -> list[dict[str, An
 
 
 def _extract_yf_statements(tk: Any) -> dict[str, Any]:
-    """Extrae balance y flujos de caja desde DataFrames de `yfinance`."""
+    """Extrae balance, flujos de caja y estado de resultados anuales de `yfinance`."""
     bs = None
     cf = None
     qcf = None
+    fin = None
     try:
         bs = getattr(tk, "balance_sheet", None)
     except Exception:
@@ -251,6 +252,20 @@ def _extract_yf_statements(tk: Any) -> dict[str, Any]:
         qcf = getattr(tk, "quarterly_cashflow", None)
     except Exception:
         qcf = None
+    try:
+        fin = getattr(tk, "financials", None)
+    except Exception:
+        fin = None
+
+    fin_op_inc_fy, fin_period, fin_op_inc_lbl = _df_extract_latest(
+        fin,
+        (
+            "Operating Income",
+            "Total Operating Income As Reported",
+            "Operating Income or Loss",
+            "EBIT",
+        ),
+    )
 
     bs_cash, bs_period, bs_cash_lbl = _df_extract_latest(bs, ("Cash And Cash Equivalents",))
     bs_st_inv, _, bs_st_inv_lbl = _df_extract_latest(bs, ("Other Short Term Investments",))
@@ -277,6 +292,9 @@ def _extract_yf_statements(tk: Any) -> dict[str, Any]:
     q_fcf_ttm, _, _ = _df_extract_ttm_4q(qcf, ("Free Cash Flow",))
 
     return {
+        "fin_period_end": fin_period,
+        "fin_operating_income_fy": fin_op_inc_fy,
+        "fin_operating_income_label": fin_op_inc_lbl,
         "bs_period_end": bs_period,
         "bs_cash": bs_cash,
         "bs_cash_label": bs_cash_lbl,
@@ -450,6 +468,20 @@ class MarketClient:
                 else:
                     stmts = _extract_yf_statements(tk)
                     tags_used: dict[str, str] = {}
+                    operating_income_fy_latest = stmts["fin_operating_income_fy"]
+                    if (
+                        operating_income_fy_latest is not None
+                        and stmts["fin_operating_income_label"]
+                    ):
+                        period_tag = (
+                            f"@{stmts['fin_period_end']}"
+                            if stmts["fin_period_end"]
+                            else ""
+                        )
+                        tags_used["operating_income_fy_latest"] = (
+                            f"yfinance:financials[{stmts['fin_operating_income_label']}]"
+                            f"{period_tag}"
+                        )
 
                     # Datos de flujo en .info (Yahoo los reporta como TTM aproximado).
                     info_ocf = _to_float(info.get("operatingCashflow"))
@@ -488,6 +520,15 @@ class MarketClient:
                         financials_period_end = stmts["cf_period_end"] or stmts["bs_period_end"]
                     elif financials_period_end is None:
                         financials_period_end = stmts["bs_period_end"] or stmts["cf_period_end"]
+
+                    # El estado de resultados anual (`Ticker.financials`) es la
+                    # fuente FY fiable para `operating_income_fy_latest` cuando
+                    # `.info` no lo ofrece (p. ej. ITX.MC). Su fecha de cierre
+                    # real prevalece para el periodo FY del snapshot.
+                    if financials_basis == "fy" and stmts["fin_period_end"]:
+                        financials_period_end = stmts["fin_period_end"]
+                    elif financials_period_end is None and stmts["fin_period_end"]:
+                        financials_period_end = stmts["fin_period_end"]
 
                     # Balance: preferir DataFrame (incluye short-term investments y leases separados).
                     cash_eq = stmts["bs_cash"]
@@ -542,6 +583,7 @@ class MarketClient:
                         "revenue_prev_fy": rev_prev,
                         "net_income_fy_latest": net_inc_ttm if financials_basis == "fy" else None,
                         "net_income_prev_fy": ni_prev,
+                        "operating_income_fy_latest": operating_income_fy_latest,
                         "operating_cash_flow_fy_latest": ocf_fy,
                         "capex_fy_latest": capex_fy,
                         "free_cash_flow_fy_latest": fcf_fy,
@@ -571,6 +613,8 @@ class MarketClient:
                         "bs_cash_and_st_investments": stmts["bs_cash_st"],
                         "bs_total_debt": stmts["bs_total_debt"],
                         "cf_period_end": stmts["cf_period_end"],
+                        "fin_period_end": stmts["fin_period_end"],
+                        "fin_operating_income_fy": stmts["fin_operating_income_fy"],
                         "cf_ocf_fy": stmts["cf_ocf_fy"],
                         "cf_capex_fy": stmts["cf_capex_fy"],
                         "cf_fcf_fy": stmts["cf_fcf_fy"],

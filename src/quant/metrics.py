@@ -11,6 +11,7 @@ Reglas estrictas:
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 
 from src.quant.schemas import (
     CurrenciesInfo,
@@ -246,6 +247,34 @@ def compute_ratios(
     return ratios, missing_reasons
 
 
+def _resolve_risk_free_rate(
+    *,
+    reporting_currency: str | None,
+    base_rate: float | None,
+    override_pct: float | None,
+    overrides_by_currency: Mapping[str, float] | None,
+) -> tuple[float | None, bool]:
+    """Resuelve la tasa libre de riesgo y si se usó un override explícito."""
+
+    normalized_ccy = reporting_currency.strip().upper() if reporting_currency else None
+    if overrides_by_currency and normalized_ccy:
+        for key, value in overrides_by_currency.items():
+            if str(key).strip().upper() == normalized_ccy and _is_finite(value):
+                return float(value), True
+    if _is_finite(override_pct):
+        return float(override_pct), True
+    return base_rate, False
+
+
+def _is_us_dgs10_source(source: str | None) -> bool:
+    """True si la tasa parece provenir del bono estadounidense DGS10."""
+
+    if source is None or not str(source).strip():
+        return True
+    normalized = str(source).strip().lower()
+    return "dgs10" in normalized or "fred" in normalized or "us" in normalized
+
+
 def compute_dcf(
     market: MarketData,
     fundamentals: FundamentalsData,
@@ -259,10 +288,43 @@ def compute_dcf(
     equity_risk_premium_pct: float = 5.0,
     projection_years: int = 5,
     beta_override: float | None = None,
+    risk_free_rate_override_pct: float | None = None,
+    risk_free_rate_by_currency: Mapping[str, float] | None = None,
+    risk_free_rate_source: str | None = None,
 ) -> tuple[DCFResult | None, list[str]]:
-    """Calcula un DCF simple por acción con transparencia total de supuestos y avisos."""
+    """Calcula un DCF simple por acción con transparencia total de supuestos y avisos.
+
+    Si la divisa de reporte no es USD y la tasa libre de riesgo proviene de
+    DGS10 (EE. UU.) sin override, se añade el aviso explícito
+    ``risk_free_rate_currency_mismatch`` en ``dcf.warnings``. El override
+    puede pasarse por divisa con ``risk_free_rate_by_currency`` (p. ej.
+    ``{"EUR": 2.8}``) o de forma escalar con ``risk_free_rate_override_pct``.
+    """
     reasons: list[str] = []
     dcf_warnings: list[str] = []
+    reporting_currency = currencies.reporting_currency
+    effective_risk_free, used_override = _resolve_risk_free_rate(
+        reporting_currency=reporting_currency,
+        base_rate=risk_free_rate_10y_pct,
+        override_pct=risk_free_rate_override_pct,
+        overrides_by_currency=risk_free_rate_by_currency,
+    )
+    normalized_reporting_ccy = (
+        reporting_currency.strip().upper() if reporting_currency else None
+    )
+    if (
+        not used_override
+        and _is_finite(effective_risk_free)
+        and normalized_reporting_ccy
+        and normalized_reporting_ccy != "USD"
+        and _is_us_dgs10_source(risk_free_rate_source)
+    ):
+        dcf_warnings.append(
+            "risk_free_rate_currency_mismatch: "
+            f"reporting_currency={normalized_reporting_ccy} usa la tasa libre "
+            f"de riesgo DGS10 de EE. UU. ({float(effective_risk_free):.2f}%); "
+            "considera un override de risk_free_rate en la divisa de reporte."
+        )
 
     fx_factor, fx_reason = _reporting_to_trading_factor(currencies)
     if fx_factor is None:
@@ -303,7 +365,7 @@ def compute_dcf(
         reasons.append("dcf (net_debt ausente)")
     if not _is_finite(shares) or float(shares) <= 0:
         reasons.append("dcf (shares ausente o <= 0)")
-    if not _is_finite(risk_free_rate_10y_pct):
+    if not _is_finite(effective_risk_free):
         reasons.append("dcf (macro.risk_free_rate_10y ausente)")
     if not _is_finite(beta) or float(beta) <= 0:
         reasons.append("dcf (beta ausente o <= 0)")
@@ -313,7 +375,7 @@ def compute_dcf(
     if reasons:
         return None, reasons
 
-    wacc_pct = float(risk_free_rate_10y_pct) + float(beta) * float(equity_risk_premium_pct)
+    wacc_pct = float(effective_risk_free) + float(beta) * float(equity_risk_premium_pct)
     if wacc_pct <= float(terminal_growth_rate_pct):
         return None, [
             f"dcf (discount_rate {wacc_pct:.2f}% <= terminal_growth {terminal_growth_rate_pct:.2f}%)"
@@ -389,7 +451,7 @@ def compute_dcf(
         cash_used=round(cash_used, 2) if cash_used is not None else None,
         debt_used=round(debt_used, 2) if debt_used is not None else None,
         shares_diluted=float(shares),
-        risk_free_rate=float(risk_free_rate_10y_pct),
+        risk_free_rate=float(effective_risk_free),
         erp=float(equity_risk_premium_pct),
         beta=float(beta),
         wacc=round(wacc_pct, 4),

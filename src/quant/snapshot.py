@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Any
 
@@ -98,8 +99,9 @@ def _evaluate_equity_quality(
         return "insufficient"
     if not missing_fields and ratios_missing_count == 0:
         return "complete"
-    if has_price and core_present >= 6 and len(missing_fields) <= 2:
-        return "complete"
+    # Regla estricta: si falta cualquier campo esencial (`missing_fields` no
+    # vacío) o hay razones de ratio sin resolver, el snapshot NO puede
+    # etiquetarse `complete`; como máximo es `partial`.
     return "partial"
 
 
@@ -118,8 +120,14 @@ def build_snapshot(
     bundle: dict[str, Any],
     *,
     dcf_params: dict[str, Any] | None = None,
+    risk_free_rate_by_currency: Mapping[str, float] | None = None,
 ) -> TickerSnapshot:
-    """Construye un `TickerSnapshot` validado con Pydantic v2 desde el router."""
+    """Construye un `TickerSnapshot` validado con Pydantic v2 desde el router.
+
+    ``risk_free_rate_by_currency`` permite inyectar un override de tasa libre
+    de riesgo por divisa de reporte (p. ej. ``{"EUR": 2.8}``) sin tocar el
+    cálculo numérico de snapshots USD.
+    """
     asset_type = bundle["asset_type"]
     metadata = SnapshotMetadata(
         ticker=str(bundle["ticker"]).upper(),
@@ -197,6 +205,12 @@ def build_snapshot(
     )
 
     dcf_kwargs = dict(dcf_params or {})
+    if (
+        risk_free_rate_by_currency is not None
+        and "risk_free_rate_by_currency" not in dcf_kwargs
+    ):
+        dcf_kwargs["risk_free_rate_by_currency"] = risk_free_rate_by_currency
+    dcf_kwargs.setdefault("risk_free_rate_source", macro.source)
     dcf_result, dcf_reasons = compute_dcf(
         market,
         fundamentals,

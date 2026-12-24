@@ -1,0 +1,713 @@
+"""Tests offline de la CLI `src/main.py` (sin red ni Telegram real)."""
+
+from __future__ import annotations
+
+import copy
+import io
+import json
+import re
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import yaml
+
+from src import main as main_module
+from src.agents.llm_client import LLMAllProvidersError, LLMResponse
+from src.agents.schemas import (
+    DebateArgument,
+    FundamentalAnalysisOutput,
+    ManagerDecision,
+    NewsTriageOutput,
+)
+from src.config import Settings
+from src.memory.store import MemoryStore
+from src.notify.formatter import format_payload
+
+FIXTURES = Path(__file__).parent / "fixtures" / "layer0"
+DUMMY_TELEGRAM_TOKEN = "123456:TEST-ONLY-DUMMY-TOKEN"
+
+
+class _FakeLLMClient:
+    def __init__(
+        self,
+        *,
+        triage_material: bool = True,
+        manager_action: str = "VIGILAR",
+        manager_rationale: str = "Resumen de decisión de prueba.",
+        memory_comparison: str = "Sin historial previo.",
+        key_bull_points: list[str] | None = None,
+        key_bear_points: list[str] | None = None,
+        next_watchpoints: list[str] | None = None,
+    ) -> None:
+        self.triage_material = triage_material
+        self.manager_action = manager_action
+        self.manager_rationale = manager_rationale
+        self.memory_comparison = memory_comparison
+        self.key_bull_points = (
+            list(key_bull_points)
+            if key_bull_points is not None
+            else ["Bull clave."]
+        )
+        self.key_bear_points = (
+            list(key_bear_points)
+            if key_bear_points is not None
+            else ["Bear clave."]
+        )
+        self.next_watchpoints = (
+            list(next_watchpoints)
+            if next_watchpoints is not None
+            else ["Observar próximos resultados."]
+        )
+        self.calls: list[SimpleNamespace] = []
+        self.closed = False
+
+    def generate_json(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        schema: type[Any],
+        *,
+        temperature: float = 0.1,
+        max_tokens: int = 2000,
+    ):
+        self.calls.append(
+            SimpleNamespace(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                schema=schema,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+        )
+        response = LLMResponse(text="{}", provider="fake", model="fake-model")
+        if schema is NewsTriageOutput:
+            parsed = NewsTriageOutput(
+                has_material_event=self.triage_material,
+                material_headlines=(),
+                summary=(
+                    "Evento material simulado."
+                    if self.triage_material
+                    else "Sin evento material, solo ruido."
+                ),
+            )
+        elif schema is FundamentalAnalysisOutput:
+            parsed = FundamentalAnalysisOutput(
+                period_summary="Periodo de prueba.",
+                strengths=["Fortaleza de prueba."],
+                red_flags=["Riesgo de prueba."],
+                data_caveats=["N/A si falta un dato."],
+            )
+        elif schema is DebateArgument:
+            is_bear = "Abogado del Diablo" in system_prompt
+            parsed = DebateArgument(
+                side="bear" if is_bear else "bull",
+                thesis_points=["Punto de prueba."],
+                evidence_cited=["market.current_price"],
+                biggest_risk_or_catalyst="Riesgo o catalizador de prueba.",
+            )
+        elif schema is ManagerDecision:
+            parsed = ManagerDecision(
+                action=self.manager_action,
+                confidence="media",
+                rationale=self.manager_rationale,
+                memory_comparison=self.memory_comparison,
+                next_watchpoints=list(self.next_watchpoints),
+                key_bull_points=list(self.key_bull_points),
+                key_bear_points=list(self.key_bear_points),
+            )
+        else:  # pragma: no cover
+            raise AssertionError(f"schema no esperado: {schema}")
+        return parsed, response
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakeTelegramClient:
+    instances: list["_FakeTelegramClient"] = []
+
+    def __init__(self) -> None:
+        self.sent: list[list[str]] = []
+
+    @classmethod
+    def from_settings(cls, settings: Settings) -> "_FakeTelegramClient":
+        instance = cls()
+        cls.instances.append(instance)
+        return instance
+
+    def __enter__(self) -> "_FakeTelegramClient":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        return None
+
+    def send_messages(self, messages: list[str], **kwargs: Any) -> list[dict[str, Any]]:
+        self.sent.append(list(messages))
+        return [{"ok": True} for _ in messages]
+
+
+def _write_config(tmp_path: Path, positions: list[dict[str, Any]]) -> Path:
+    data = {
+        "portfolio": {
+            "name": "Cartera Test",
+            "base_currency_note": "EUR",
+            "max_debate_rounds": 2,
+        },
+        "cadence": {
+            "daily": {
+                "enabled": True,
+                "use_llm": False,
+                "price_move_alert_pct": 5.0,
+                "drawdown_52w_alert_pct": 20.0,
+            },
+            "weekly": {"enabled": True, "use_llm": False},
+            "quarterly": {
+                "enabled": True,
+                "use_llm": True,
+                "trigger_on_new_filing": True,
+            },
+        },
+        "positions": positions,
+        "alerts": {
+            "telegram_enabled": True,
+            "send_on_data_errors": True,
+            "send_heartbeat_when_no_alerts": False,
+        },
+    }
+    path = tmp_path / "portfolio.test.yaml"
+    path.write_text(
+        yaml.safe_dump(data, sort_keys=False, allow_unicode=True),
+        encoding="utf-8",
+    )
+    return path
+
+
+def _position(ticker: str, asset_type: str = "equity_us", weight: float = 100.0) -> dict[str, Any]:
+    return {
+        "ticker": ticker,
+        "asset_type": asset_type,
+        "target_weight_pct": weight,
+        "thesis_notes": "Tesis de prueba sin datos sensibles.",
+    }
+
+
+def _bundle_for(ticker: str, asset_type: str = "equity_us") -> dict[str, Any]:
+    bundle = json.loads(
+        (FIXTURES / "equity_us_complete.json").read_text(encoding="utf-8")
+    )
+    bundle = copy.deepcopy(bundle)
+    bundle["ticker"] = ticker
+    bundle["asset_type"] = asset_type
+    return bundle
+
+
+def test_skip_llm_prints_layer0_table_without_llm_or_memory(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    config_path = _write_config(
+        tmp_path,
+        [
+            _position("EXUS", weight=60.0),
+            _position("EMPTY", asset_type="equity_intl", weight=40.0),
+        ],
+    )
+    settings = Settings.from_env(env={"SEC_USER_AGENT": "Test test@example.com"})
+    monkeypatch.setattr(main_module, "load_settings", lambda: settings)
+
+    def fake_fetch(ticker: str, asset_type: str, **kwargs: Any) -> dict[str, Any]:
+        if ticker == "EMPTY":
+            bundle = _bundle_for(ticker, asset_type)
+            bundle["market"] = {}
+            bundle["fundamentals"] = {}
+            bundle["headlines"] = []
+            return bundle
+        return _bundle_for(ticker, asset_type)
+
+    monkeypatch.setattr(main_module, "fetch_ticker_bundle", fake_fetch)
+
+    def fail_llm(*args: Any, **kwargs: Any):
+        raise AssertionError("--skip-llm no debe crear LLMClient")
+
+    monkeypatch.setattr(main_module, "LLMClient", fail_llm)
+    memory_dir = tmp_path / "memory"
+    cache_dir = tmp_path / "cache"
+
+    rc = main_module.main(
+        [
+            "--config",
+            str(config_path),
+            "--skip-llm",
+            "--memory-dir",
+            str(memory_dir),
+            "--cache-dir",
+            str(cache_dir),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert "Resumen Capa 0 (--skip-llm)" in captured.out
+    assert "EXUS" in captured.out and "EMPTY" in captured.out
+    assert "complete" in captured.out and "insufficient" in captured.out
+    assert "N/A" in captured.out  # DCF ausente del ticker sin datos
+    assert not memory_dir.exists()
+
+
+def test_dry_run_formats_preview_writes_memory_and_never_calls_telegram(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    config_path = _write_config(tmp_path, [_position("EXUS")])
+    settings = Settings.from_env(
+        env={
+            "TELEGRAM_BOT_TOKEN": DUMMY_TELEGRAM_TOKEN,
+            "TELEGRAM_CHAT_ID": "999999",
+        }
+    )
+    monkeypatch.setattr(main_module, "load_settings", lambda: settings)
+    monkeypatch.setattr(
+        main_module,
+        "fetch_ticker_bundle",
+        lambda ticker, asset_type, **kwargs: _bundle_for(ticker, asset_type),
+    )
+    fake_llm = _FakeLLMClient(triage_material=True, manager_action="PROFUNDIZAR")
+    monkeypatch.setattr(main_module, "LLMClient", lambda **kwargs: fake_llm)
+
+    class _ExplodingTelegram:
+        @classmethod
+        def from_settings(cls, settings: Settings):
+            raise AssertionError("--dry-run no debe instanciar TelegramClient")
+
+    monkeypatch.setattr(main_module, "TelegramClient", _ExplodingTelegram)
+    memory_dir = tmp_path / "memory"
+
+    rc = main_module.main(
+        [
+            "--config",
+            str(config_path),
+            "--cadence",
+            "weekly",
+            "--tickers",
+            "EXUS",
+            "--dry-run",
+            "--min-llm-interval",
+            "0",
+            "--memory-dir",
+            str(memory_dir),
+            "--cache-dir",
+            str(tmp_path / "cache"),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert "[DRY-RUN] Vista previa Telegram EXUS" in captured.out
+    assert "accion=PROFUNDIZAR" in captured.out
+    assert "<b>" in captured.out  # vista previa HTML del formatter
+    assert DUMMY_TELEGRAM_TOKEN not in captured.out
+    assert DUMMY_TELEGRAM_TOKEN not in captured.err
+    assert len(fake_llm.calls) == 5  # fundamental + triage + bull + bear + manager
+    assert fake_llm.closed is True
+
+    store = MemoryStore(memory_dir)
+    history = store.load_history("EXUS")
+    assert len(history) == 1
+    assert history[0].action == "PROFUNDIZAR"
+    assert history[0].thesis_summary
+
+
+def test_ruido_is_suppressed_in_telegram_by_default_and_sent_with_flag(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    _FakeTelegramClient.instances = []
+    config_path = _write_config(tmp_path, [_position("EXUS")])
+    settings = Settings.from_env(
+        env={
+            "TELEGRAM_BOT_TOKEN": DUMMY_TELEGRAM_TOKEN,
+            "TELEGRAM_CHAT_ID": "999999",
+        }
+    )
+    monkeypatch.setattr(main_module, "load_settings", lambda: settings)
+    monkeypatch.setattr(
+        main_module,
+        "fetch_ticker_bundle",
+        lambda ticker, asset_type, **kwargs: _bundle_for(ticker, asset_type),
+    )
+    fake_llm = _FakeLLMClient(triage_material=False)
+    monkeypatch.setattr(main_module, "LLMClient", lambda **kwargs: fake_llm)
+    monkeypatch.setattr(main_module, "TelegramClient", _FakeTelegramClient)
+    memory_dir = tmp_path / "memory"
+    common_args = [
+        "--config",
+        str(config_path),
+        "--cadence",
+        "daily",
+        "--tickers",
+        "EXUS",
+        "--min-llm-interval",
+        "0",
+        "--memory-dir",
+        str(memory_dir),
+        "--cache-dir",
+        str(tmp_path / "cache"),
+    ]
+
+    rc_default = main_module.main(common_args)
+    captured_default = capsys.readouterr()
+    assert rc_default == 0
+    assert "accion=RUIDO" in captured_default.out
+    assert _FakeTelegramClient.instances == []
+    assert len(fake_llm.calls) == 1  # solo triaje: ahorro de cuota
+
+    rc_notify = main_module.main([*common_args, "--notify-ruido"])
+    capsys.readouterr()
+    assert rc_notify == 0
+    assert len(_FakeTelegramClient.instances) == 1
+    assert len(_FakeTelegramClient.instances[0].sent) == 1
+
+
+def test_skip_memory_write_does_not_persist_history(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    config_path = _write_config(tmp_path, [_position("EXUS")])
+    monkeypatch.setattr(main_module, "load_settings", lambda: Settings.from_env(env={}))
+    monkeypatch.setattr(
+        main_module,
+        "fetch_ticker_bundle",
+        lambda ticker, asset_type, **kwargs: _bundle_for(ticker, asset_type),
+    )
+    fake_llm = _FakeLLMClient(manager_action="VIGILAR")
+    monkeypatch.setattr(main_module, "LLMClient", lambda **kwargs: fake_llm)
+    memory_dir = tmp_path / "memory-should-not-be-written"
+
+    rc = main_module.main(
+        [
+            "--config",
+            str(config_path),
+            "--dry-run",
+            "--tickers",
+            "EXUS",
+            "--skip-memory-write",
+            "--min-llm-interval",
+            "0",
+            "--memory-dir",
+            str(memory_dir),
+            "--cache-dir",
+            str(tmp_path / "cache"),
+        ]
+    )
+    capsys.readouterr()
+    assert rc == 0
+    assert not memory_dir.exists() or list(memory_dir.iterdir()) == []
+
+
+def test_one_ticker_failure_does_not_stop_batch(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    config_path = _write_config(
+        tmp_path,
+        [
+            _position("BROKEN", weight=50.0),
+            _position("EXUS", weight=50.0),
+        ],
+    )
+    monkeypatch.setattr(main_module, "load_settings", lambda: Settings.from_env(env={}))
+
+    def fake_fetch(ticker: str, asset_type: str, **kwargs: Any) -> dict[str, Any]:
+        if ticker == "BROKEN":
+            raise RuntimeError("fallo simulado de Capa 0")
+        return _bundle_for(ticker, asset_type)
+
+    monkeypatch.setattr(main_module, "fetch_ticker_bundle", fake_fetch)
+    fake_llm = _FakeLLMClient(manager_action="VIGILAR")
+    monkeypatch.setattr(main_module, "LLMClient", lambda **kwargs: fake_llm)
+
+    rc = main_module.main(
+        [
+            "--config",
+            str(config_path),
+            "--dry-run",
+            "--tickers",
+            "BROKEN,EXUS",
+            "--skip-memory-write",
+            "--min-llm-interval",
+            "0",
+            "--memory-dir",
+            str(tmp_path / "memory"),
+            "--cache-dir",
+            str(tmp_path / "cache"),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 1  # hubo un fallo parcial documentado
+    assert "FALLO BROKEN" in captured.err
+    assert "fallo simulado de Capa 0" in captured.err
+    assert "EXUS: accion=VIGILAR" in captured.out
+    assert "[DRY-RUN] Vista previa Telegram EXUS" in captured.out
+    assert len(fake_llm.calls) == 5  # solo se ejecutó el comité de EXUS
+
+
+def test_missing_default_config_returns_error(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(main_module, "load_settings", lambda: Settings.from_env(env={}))
+    rc = main_module.main(["--skip-llm"])
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "--config" in captured.err
+
+
+def test_dry_run_preview_is_structured_html_without_raw_json(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    config_path = _write_config(tmp_path, [_position("EXUS", weight=60.0)])
+    settings = Settings.from_env(env={})
+    monkeypatch.setattr(main_module, "load_settings", lambda: settings)
+
+    def fake_fetch(ticker: str, asset_type: str, **kwargs: Any) -> dict[str, Any]:
+        bundle = _bundle_for(ticker, asset_type)
+        bundle["financials_period_end"] = "2026-06-30"
+        bundle["financials_basis"] = "fy"
+        bundle["reconciliation_warnings"] = [
+            "Discrepancia <EDGAR> vs yfinance"
+        ]
+        return bundle
+
+    monkeypatch.setattr(main_module, "fetch_ticker_bundle", fake_fetch)
+    fake_llm = _FakeLLMClient(
+        triage_material=True,
+        manager_action="PROFUNDIZAR",
+        manager_rationale="Resumen con <tag> y → seguro.",
+        memory_comparison=(
+            "Historial de MemoryStore: Sin evaluaciones previas registradas. "
+            "=> N/A"
+        ),
+        key_bull_points=[f"Bull clave {i}." for i in range(1, 8)],
+        key_bear_points=[f"Bear clave {i}." for i in range(1, 8)],
+        next_watchpoints=[f"Vigilar {i}." for i in range(1, 8)],
+    )
+    monkeypatch.setattr(main_module, "LLMClient", lambda **kwargs: fake_llm)
+
+    rc = main_module.main(
+        [
+            "--config",
+            str(config_path),
+            "--cadence",
+            "weekly",
+            "--tickers",
+            "EXUS",
+            "--dry-run",
+            "--skip-memory-write",
+            "--min-llm-interval",
+            "0",
+            "--memory-dir",
+            str(tmp_path / "memory"),
+            "--cache-dir",
+            str(tmp_path / "cache"),
+        ]
+    )
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "[DRY-RUN] Vista previa Telegram EXUS" in out
+    assert '{"accion"' not in out
+    assert re.search(r'\{\s*"', out) is None
+
+    assert "<b>Comité EXUS — weekly</b>" in out
+    assert "<b>Acción</b>: PROFUNDIZAR" in out
+    assert "<b>Confianza</b>: media" in out
+    assert "<b>Calidad datos</b>: partial" in out
+
+    assert "<b>Cifras Capa 0</b>" in out
+    assert "<b>Precio actual</b>: 100.00 USD" in out
+    assert "<b>DCF intrínseco</b>: 184.23 USD" in out
+    assert "<b>Upside DCF</b>: 84.23%" in out
+    assert "<b>Periodo financiero</b>: FY 2026-06-30" in out
+    assert "<b>Peso objetivo</b>: 60.0%" in out
+
+    assert "<b>Resumen</b>" in out
+    assert "Resumen con &lt;tag&gt; y → seguro." in out
+    assert "<b>A favor (Bull)</b>" in out
+    assert "<b>En contra (Bear)</b>" in out
+    for index in range(1, 6):
+        assert f"Bull clave {index}." in out
+        assert f"Bear clave {index}." in out
+    assert "Bull clave 6." not in out
+    assert "Bear clave 6." not in out
+
+    assert "<b>Memoria previa</b>" in out
+    assert "Sin evaluaciones previas registradas." in out
+    assert "=> N/A" not in out
+
+    assert "<b>Próximos puntos a vigilar</b>" in out
+    for index in range(1, 6):
+        assert f"Vigilar {index}." in out
+    assert "Vigilar 6." not in out
+
+    assert "<b>Alertas / faltantes</b>" in out
+    assert "Discrepancia &lt;EDGAR&gt; vs yfinance" in out
+    assert "short_term_investments ausente" in out
+    assert "<b>Campos faltantes</b>" in out
+    assert "llm_calls=5" in out
+    assert "proveedores=fake" in out
+    assert "modelos=fake-model" in out
+
+
+def test_dry_run_etf_preview_shows_ter_yield_and_na_dcf(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    config_path = _write_config(
+        tmp_path,
+        [_position("CSPX.L", asset_type="etf", weight=25.0)],
+    )
+    monkeypatch.setattr(
+        main_module, "load_settings", lambda: Settings.from_env(env={})
+    )
+    etf_bundle = json.loads(
+        (FIXTURES / "etf_sample.json").read_text(encoding="utf-8")
+    )
+    etf_bundle["ticker"] = "CSPX.L"
+    etf_bundle["etf_metrics"]["aum"] = None
+
+    monkeypatch.setattr(
+        main_module,
+        "fetch_ticker_bundle",
+        lambda ticker, asset_type, **kwargs: copy.deepcopy(etf_bundle),
+    )
+    fake_llm = _FakeLLMClient(
+        triage_material=True,
+        manager_action="VIGILAR",
+        key_bull_points=["Diversificación amplia."],
+        key_bear_points=["Concentración en tecnológicas."],
+    )
+    monkeypatch.setattr(main_module, "LLMClient", lambda **kwargs: fake_llm)
+
+    rc = main_module.main(
+        [
+            "--config",
+            str(config_path),
+            "--cadence",
+            "weekly",
+            "--tickers",
+            "CSPX.L",
+            "--dry-run",
+            "--skip-memory-write",
+            "--min-llm-interval",
+            "0",
+            "--memory-dir",
+            str(tmp_path / "memory"),
+            "--cache-dir",
+            str(tmp_path / "cache"),
+        ]
+    )
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert '{"accion"' not in out
+    assert "<b>Precio actual</b>: 620.50 USD" in out
+    assert "<b>DCF intrínseco</b>: N/A" in out
+    assert "<b>Upside DCF</b>: N/A" in out
+    assert "<b>TER</b>: 0.07%" in out
+    assert "<b>Yield</b>: 0.00%" in out
+    assert "Periodo financiero" not in out
+    assert "<b>Peso objetivo</b>: 25.0%" in out
+    assert "<b>Alertas / faltantes</b>" in out
+    assert "<b>Campos faltantes</b>: etf_metrics.aum" in out
+
+
+def test_main_tolerates_stream_without_reconfigure_and_unicode_arrow(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    config_path = _write_config(tmp_path, [_position("EXUS")])
+    monkeypatch.setattr(
+        main_module, "load_settings", lambda: Settings.from_env(env={})
+    )
+    monkeypatch.setattr(
+        main_module,
+        "fetch_ticker_bundle",
+        lambda ticker, asset_type, **kwargs: _bundle_for(ticker, asset_type),
+    )
+    fake_llm = _FakeLLMClient(
+        manager_action="VIGILAR",
+        manager_rationale="Análisis con → y acentos: ñ á é.",
+    )
+    monkeypatch.setattr(main_module, "LLMClient", lambda **kwargs: fake_llm)
+
+    out = io.StringIO()
+    err = io.StringIO()
+    assert not hasattr(out, "reconfigure")
+    monkeypatch.setattr(main_module.sys, "stdout", out)
+    monkeypatch.setattr(main_module.sys, "stderr", err)
+
+    rc = main_module.main(
+        [
+            "--config",
+            str(config_path),
+            "--dry-run",
+            "--skip-memory-write",
+            "--tickers",
+            "EXUS",
+            "--min-llm-interval",
+            "0",
+            "--memory-dir",
+            str(tmp_path / "memory"),
+            "--cache-dir",
+            str(tmp_path / "cache"),
+        ]
+    )
+    assert rc == 0
+    assert "→" in out.getvalue()
+    assert "ñ á é" in out.getvalue()
+    assert err.getvalue() == ""
+
+
+def test_reconfigure_stdio_utf8_sets_utf8_replace_on_both_streams(
+    monkeypatch,
+) -> None:
+    class _ReconfigurableStream(io.StringIO):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls: list[dict[str, str]] = []
+
+        def reconfigure(self, **kwargs: str) -> None:
+            self.calls.append(kwargs)
+
+    out = _ReconfigurableStream()
+    err = _ReconfigurableStream()
+    monkeypatch.setattr(main_module.sys, "stdout", out)
+    monkeypatch.setattr(main_module.sys, "stderr", err)
+
+    main_module._reconfigure_stdio_utf8()
+
+    assert out.calls == [{"encoding": "utf-8", "errors": "replace"}]
+    assert err.calls == [{"encoding": "utf-8", "errors": "replace"}]
+
+
+def test_formatter_notification_mapping_message_is_not_raw_json() -> None:
+    chunks = format_payload(
+        {
+            "title": "Comité EXUS",
+            "messages": [
+                {"accion": "PROFUNDIZAR", "precio": None, "nota": "<b>riesgo</b>"}
+            ],
+        }
+    )
+    text = "\n".join(chunks)
+    assert '{"accion"' not in text
+    assert "<b>accion</b>: PROFUNDIZAR" in text
+    assert "<b>precio</b>: N/A" in text
+    assert "&lt;b&gt;riesgo&lt;/b&gt;" in text

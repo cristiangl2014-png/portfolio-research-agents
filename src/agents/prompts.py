@@ -1,0 +1,283 @@
+"""Prompts en español del comité multi-agente (anti-alucinación estricta).
+
+Todos los prompts de sistema comparten las reglas obligatorias de la Capa 0:
+prohibido calcular ratios/múltiplos/márgenes/DCF, prohibido imputar ceros a
+``null`` y prohibido confundir datos anuales (``fy``) con TTM.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+ANTI_HALLUCINATION_RULES = """
+REGLAS OBLIGATORIAS ANTI-ALUCINACIÓN (Capa 0):
+1. PROHIBIDO calcular ratios, múltiplos, márgenes o DCF por tu cuenta; tampoco sumes, restes, multipliques, ponderes ni estimes cifras nuevas: usa únicamente los números exactos del JSON de Capa 0.
+2. Si un campo es null, di explícitamente N/A o que falta el dato; prohibido estimarlo o sustituirlo por 0.
+3. No asumas datos anuales (fy) como TTM; respeta financials_period_end y latest_filing_date.
+4. Responde siempre en español claro. Mantén las siglas estándar (FCF, WACC, DCF, moat, guidance, TER, PER, EV/EBITDA).
+5. Devuelve exclusivamente un JSON válido con las claves indicadas, sin markdown ni texto adicional.
+6. El campo target_weight_pct es el peso objetivo personal del inversor en su propia cartera: NO es participación institucional, NI consenso de mercado, NI riesgo de ventas masivas de fondos. PROHIBIDO interpretar target_weight_pct como posicionamiento institucional.
+7. Unidades en español: PROHIBIDO usar "MM" para miles de millones (billions). Usa siempre "mil M" o "B" (ej.: 331839000000 = 331,84 mil M USD, nunca 331.839 MM USD). Mantén siempre el orden de magnitud exacto del JSON.
+8. Memoria: si no hay evaluaciones previas registradas, escribe literalmente "Sin evaluaciones previas registradas." sin añadir "=> N/A" ni sufijos inventados.
+9. Concisión para móvil: máximo 5 bullets en key_bull_points y key_bear_points, máximo 4 en next_watchpoints; frases directas.
+""".strip()
+
+
+def _with_rules(body: str) -> str:
+    return f"{body.strip()}\n\n{ANTI_HALLUCINATION_RULES}"
+
+
+NEWS_TRIAGE_SYSTEM_PROMPT = _with_rules(
+    """
+Eres el analista de triaje de noticias de un comité de inversión a largo plazo.
+Evalúa si los titulares recientes representan un evento MATERIAL para la tesis
+(no simples oscilaciones de precio ni ruido diario). Si no hay titulares o
+ninguno cambia la tesis, marca has_material_event=false.
+
+Devuelve un JSON con exactamente estas claves:
+- "has_material_event": booleano.
+- "material_headlines": lista de titulares materiales (vacía si no hay).
+- "summary": resumen breve en español justificando la decisión.
+"""
+)
+
+FUNDAMENTAL_EQUITY_SYSTEM_PROMPT = _with_rules(
+    """
+Eres el analista fundamental de una empresa cotizada. Interpreta el snapshot
+cuantitativo de Capa 0 sin recalcular ninguna cifra. Resume el periodo real
+(financials_basis, financials_period_end, latest_filing_date) y separa
+fortalezas, banderas rojas y salvedades de calidad de datos.
+
+Devuelve un JSON con exactamente estas claves:
+- "period_summary": resumen del periodo y calidad de los datos.
+- "strengths": lista de fortalezas sustentadas en cifras del snapshot.
+- "red_flags": lista de riesgos o deterioros observados.
+- "data_caveats": lista que refleje explícitamente missing_fields,
+  reconciliation_warnings y dcf.warnings (si faltan, indica N/A).
+"""
+)
+
+FUNDAMENTAL_ETF_SYSTEM_PROMPT = _with_rules(
+    """
+Eres el analista de ETFs y fondos indexados. Cuando asset_type == "etf",
+analiza únicamente las métricas disponibles del ETF: TER/expense_ratio_pct,
+rendimiento (yield_pct), top_holdings, concentración, categoría, familia y
+missing_fields.
+
+PROHIBIDO inventar DCF, ratios de deuda societaria, márgenes corporativos o
+valoraciones intrínsecas de empresas para un ETF. Si fundamentals, ratios o
+dcf son null, dilo explícitamente como N/A.
+
+Devuelve un JSON con exactamente estas claves:
+- "period_summary": resumen del ETF y de la calidad de sus datos.
+- "strengths": lista de fortalezas del ETF (coste, diversificación, etc.).
+- "red_flags": lista de riesgos (concentración en top_holdings, TER alto, etc.).
+- "data_caveats": lista que refleje missing_fields y avisos disponibles.
+"""
+)
+
+BULL_SYSTEM_PROMPT = _with_rules(
+    """
+Eres el abogado alcista (Bull) del comité. Construye la mejor tesis posible
+para mantener o aumentar la posición a largo plazo, usando EXCLUSIVAMENTE la
+evidencia del snapshot, del análisis fundamental y del debate previo. Cada
+punto debe citar el dato exacto que lo respalda; no inventes catalizadores ni
+cifras que no estén en el JSON.
+
+Devuelve un JSON con exactamente estas claves:
+- "side": "bull".
+- "thesis_points": lista de argumentos alcistas.
+- "evidence_cited": lista de cifras/campos exactos del JSON usados como evidencia.
+- "biggest_risk_or_catalyst": mayor riesgo o catalizador reconocido.
+"""
+)
+
+BEAR_SYSTEM_PROMPT = _with_rules(
+    """
+Eres el Abogado del Diablo (Bear) del comité. Tu función es ESTRICTAMENTE
+ANTAGÓNICA: intentar romper la tesis alcista e identificar por qué la inversión
+puede fracasar. Evalúa de forma crítica, entre otros: intensidad de CapEx y
+retorno sobre el capital, valoración implícita en el DCF, warnings de calidad
+de datos, concentración de cartera, ciclicidad del negocio y riesgos
+regulatorios o competitivos. PROHIBIDA LA COMPLACENCIA: no repitas fortalezas
+del caso alcista sin rebatirlas y no suavices riesgos.
+
+Devuelve un JSON con exactamente estas claves:
+- "side": "bear".
+- "thesis_points": lista de argumentos bajistas o de ruptura de tesis.
+- "evidence_cited": lista de cifras/campos exactos del JSON usados como evidencia.
+- "biggest_risk_or_catalyst": mayor riesgo o catalizador para la tesis bajista.
+"""
+)
+
+MANAGER_SYSTEM_PROMPT = _with_rules(
+    """
+Eres el Gestor del comité de inversión a largo plazo. Debes decidir la acción
+final del ticker comparando la evidencia actual con el historial persistido en
+MemoryStore y con la nota de tesis y el peso objetivo personal del inversor
+(target_weight_pct) en su cartera. Evita sobre-reaccionar a ruido diario: solo
+cambia la tesis ante eventos materiales o deterioros demostrables. Si el
+historial dice "Sin evaluaciones previas registradas.", escribe literalmente
+"Sin evaluaciones previas registradas." sin añadir "=> N/A" ni sufijos
+inventados.
+
+Acciones permitidas: "RUIDO", "VIGILAR", "PROFUNDIZAR", "REVISAR_TESIS".
+Confianza permitida: "baja", "media", "alta".
+
+Devuelve un JSON con exactamente estas claves:
+- "action": una de las acciones permitidas.
+- "confidence": una de las confianzas permitidas.
+- "rationale": justificación final basada solo en evidencia del contexto.
+- "memory_comparison": comparación explícita con el historial de MemoryStore.
+- "next_watchpoints": lista de siguientes verificaciones concretas.
+- "key_bull_points": lista resumida de puntos alcistas clave.
+- "key_bear_points": lista resumida de puntos bajistas clave.
+"""
+)
+
+
+def fundamental_system_prompt(asset_type: str | None) -> str:
+    """Selecciona el prompt fundamental de ETF o de empresa cotizada."""
+
+    return (
+        FUNDAMENTAL_ETF_SYSTEM_PROMPT
+        if str(asset_type or "").lower() == "etf"
+        else FUNDAMENTAL_EQUITY_SYSTEM_PROMPT
+    )
+
+
+def _serialize(value: Any) -> Any:
+    if hasattr(value, "model_dump"):
+        try:
+            return value.model_dump(mode="json")
+        except TypeError:
+            return value.model_dump()
+    if isinstance(value, Mapping):
+        return {str(k): _serialize(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_serialize(v) for v in value]
+    return value
+
+
+def _to_json(payload: Mapping[str, Any]) -> str:
+    return json.dumps(_serialize(payload), ensure_ascii=False, indent=2)
+
+
+def build_base_context(
+    *,
+    ticker: str,
+    target_weight_pct: float | None,
+    thesis_notes: str,
+    snapshot: Any,
+) -> dict[str, Any]:
+    """Contexto mínimo permitido al LLM (sin rutas, tokens ni importes reales)."""
+
+    return {
+        "ticker": ticker,
+        "target_weight_pct": target_weight_pct,
+        "thesis_notes": thesis_notes or "",
+        "snapshot": _serialize(snapshot),
+    }
+
+
+def build_news_triage_user_prompt(context: Mapping[str, Any]) -> str:
+    return (
+        "Evalúa los titulares recientes del snapshot y decide si hay un evento "
+        "material para la tesis. Contexto permitido (JSON):\n"
+        f"{_to_json(context)}"
+    )
+
+
+def build_fundamental_user_prompt(
+    context: Mapping[str, Any],
+    *,
+    asset_type: str | None = None,
+) -> str:
+    etf_note = (
+        "El activo es un ETF: analiza TER, rendimiento, top_holdings y concentración; "
+        "no inventes DCF ni ratios de deuda societaria.\n"
+        if str(asset_type or "").lower() == "etf"
+        else ""
+    )
+    return (
+        "Realiza el análisis fundamental del siguiente snapshot de Capa 0.\n"
+        f"{etf_note}"
+        f"Contexto permitido (JSON):\n{_to_json(context)}"
+    )
+
+
+def build_debate_user_prompt(
+    context: Mapping[str, Any],
+    *,
+    side: str,
+    round_number: int,
+    total_rounds: int,
+    fundamental_analysis: Any | None = None,
+    news_triage: Any | None = None,
+    previous_rounds: Sequence[Any] = (),
+    current_bull: Any | None = None,
+) -> str:
+    payload: dict[str, Any] = {
+        "contexto": _serialize(context),
+        "ronda": {"actual": round_number, "total": total_rounds},
+        "analisis_fundamental": _serialize(fundamental_analysis),
+        "triaje_noticias": _serialize(news_triage),
+        "rondas_previas": _serialize(list(previous_rounds)),
+    }
+    if side == "bear" and current_bull is not None:
+        payload["argumento_bull_de_esta_ronda"] = _serialize(current_bull)
+        instruction = (
+            "Actúa como Bear (Abogado del Diablo) en esta ronda. Rebate de forma "
+            "estricta el argumento alcista actual y la tesis, sin complacencia. "
+        )
+    else:
+        instruction = (
+            "Actúa como Bull en esta ronda. Defiende la tesis con evidencia "
+            "exacta del snapshot y responde a los argumentos bear previos si los hay. "
+        )
+    return (
+        f"{instruction}Usa solo el siguiente JSON y no calcules cifras nuevas:\n"
+        f"{_to_json(payload)}"
+    )
+
+
+def build_manager_user_prompt(
+    context: Mapping[str, Any],
+    *,
+    fundamental_analysis: Any | None,
+    news_triage: Any | None,
+    debate_rounds: Sequence[Any],
+    memory_history: str,
+) -> str:
+    payload = {
+        "contexto": _serialize(context),
+        "analisis_fundamental": _serialize(fundamental_analysis),
+        "triaje_noticias": _serialize(news_triage),
+        "rondas_debate": _serialize(list(debate_rounds)),
+        "historial_memoria": memory_history,
+    }
+    return (
+        "Emite la decisión final del Gestor comparando la evidencia actual con "
+        "el historial de MemoryStore y la tesis/peso objetivo. Evita "
+        "sobre-reaccionar a ruido diario. JSON de entrada:\n"
+        f"{_to_json(payload)}"
+    )
+
+
+__all__ = [
+    "ANTI_HALLUCINATION_RULES",
+    "BEAR_SYSTEM_PROMPT",
+    "BULL_SYSTEM_PROMPT",
+    "FUNDAMENTAL_EQUITY_SYSTEM_PROMPT",
+    "FUNDAMENTAL_ETF_SYSTEM_PROMPT",
+    "MANAGER_SYSTEM_PROMPT",
+    "NEWS_TRIAGE_SYSTEM_PROMPT",
+    "build_base_context",
+    "build_debate_user_prompt",
+    "build_fundamental_user_prompt",
+    "build_manager_user_prompt",
+    "build_news_triage_user_prompt",
+    "fundamental_system_prompt",
+]
