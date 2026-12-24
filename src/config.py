@@ -516,6 +516,65 @@ class PositionConfig(BaseModel):
         return value
 
 
+class WatchlistItem(BaseModel):
+    """Candidata del Scout (sin pesos ni secretos, compatible con cartera)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    ticker: str
+    name: str | None = None
+    asset_type: Literal["equity_us", "equity_intl", "etf"]
+    region: str | None = None
+    exchange: str | None = None
+    thesis_notes: str = ""
+    invalidation_criteria: list[str] = Field(default_factory=list)
+
+    @field_validator("ticker", mode="before")
+    @classmethod
+    def _ticker_non_empty(cls, value: Any) -> str:
+        if value is None:
+            raise ValueError("ticker no puede estar vacío")
+        text = str(value).strip()
+        if not text:
+            raise ValueError("ticker no puede estar vacío")
+        return text
+
+    @field_validator("thesis_notes", mode="before")
+    @classmethod
+    def _notes_none_to_empty(cls, value: Any) -> Any:
+        if value is None:
+            return ""
+        return value
+
+    @field_validator("invalidation_criteria", mode="before")
+    @classmethod
+    def _criteria_none_to_empty(cls, value: Any) -> Any:
+        if value is None:
+            return []
+        return value
+
+
+class WatchlistConfig(BaseModel):
+    """Lista versionada de candidatas para el modo Scout."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    watchlist: list[WatchlistItem] = Field(min_length=1)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_items_alias(cls, data: Any) -> Any:
+        if isinstance(data, Mapping) and "watchlist" not in data and "items" in data:
+            updated = dict(data)
+            updated["watchlist"] = updated.pop("items")
+            return updated
+        return data
+
+    @property
+    def items(self) -> list[WatchlistItem]:
+        return self.watchlist
+
+
 class AlertsConfig(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -581,10 +640,36 @@ def load_portfolio_text(text: str) -> PortfolioConfig:
     return parse_portfolio_yaml(text)
 
 
+DEFAULT_WATCHLIST_PATH = Path("config/watchlist.yaml")
+
+
+def parse_watchlist_yaml(text: str) -> WatchlistConfig:
+    """Valida texto YAML de watchlist del Scout."""
+
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"YAML de watchlist inválido: {exc}") from exc
+    if not isinstance(data, Mapping):
+        raise ValueError("La configuración YAML de watchlist debe ser un mapeo.")
+    return WatchlistConfig.model_validate(data)
+
+
+def load_watchlist_config(
+    path: Path | str = DEFAULT_WATCHLIST_PATH,
+) -> WatchlistConfig:
+    """Lee y valida ``config/watchlist.yaml`` (UTF-8)."""
+
+    watchlist_path = Path(path)
+    text = watchlist_path.read_text(encoding="utf-8")
+    return parse_watchlist_yaml(text)
+
+
 __all__ = [
     "AlertsConfig",
     "CadenceConfig",
     "DEFAULT_MODELS_CONFIG_PATH",
+    "DEFAULT_WATCHLIST_PATH",
     "DailyCadence",
     "LLMProviderConfig",
     "ModelConfigError",
@@ -598,13 +683,17 @@ __all__ = [
     "Settings",
     "WEIGHT_TOTAL_MAX_PCT",
     "WEIGHT_TOTAL_TARGET_PCT",
+    "WatchlistConfig",
+    "WatchlistItem",
     "WeeklyCadence",
     "load_models_config",
     "load_portfolio_config",
     "load_portfolio_text",
     "load_role_provider_chains",
     "load_settings",
+    "load_watchlist_config",
     "parse_models_yaml",
     "parse_portfolio_yaml",
+    "parse_watchlist_yaml",
     "resolve_role_providers",
 ]
