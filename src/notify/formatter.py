@@ -175,6 +175,14 @@ def _render_notification(
     for message in _as_list(payload.get("messages")):
         if isinstance(message, str):
             message_blocks.append(escape_html(message))
+        elif isinstance(message, Mapping):
+            if not message:
+                message_blocks.append(NA_VALUE)
+            else:
+                lines: list[str] = []
+                for key, value in message.items():
+                    lines.extend(_render_entry(str(key), value, 0))
+                message_blocks.append("\n".join(lines))
         else:
             message_blocks.append(format_value(message))
     if message_blocks:

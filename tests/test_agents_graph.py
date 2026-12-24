@@ -173,6 +173,50 @@ def test_prompts_include_mandatory_rules_and_role_constraints() -> None:
     assert "ruido diario" in manager
 
 
+def test_prompts_include_target_weight_units_memory_and_mobile_rules() -> None:
+    rules = prompts.ANTI_HALLUCINATION_RULES
+    assert "target_weight_pct" in rules
+    assert "peso objetivo personal del inversor" in rules
+    assert "NO es participación institucional" in rules
+    assert "NI consenso de mercado" in rules
+    assert "NI riesgo de ventas masivas de fondos" in rules
+    assert (
+        "PROHIBIDO interpretar target_weight_pct como posicionamiento institucional"
+        in rules
+    )
+    assert 'PROHIBIDO usar "MM"' in rules
+    assert '"mil M" o "B"' in rules
+    assert "331839000000 = 331,84 mil M USD" in rules
+    assert "331.839 MM USD" in rules
+    assert "Sin evaluaciones previas registradas." in rules
+    assert 'sin añadir "=> N/A" ni sufijos inventados' in rules
+    assert "máximo 5 bullets en key_bull_points y key_bear_points" in rules
+    assert "máximo 4 en next_watchpoints" in rules
+
+    system_prompts = [
+        prompts.NEWS_TRIAGE_SYSTEM_PROMPT,
+        prompts.FUNDAMENTAL_EQUITY_SYSTEM_PROMPT,
+        prompts.FUNDAMENTAL_ETF_SYSTEM_PROMPT,
+        prompts.BULL_SYSTEM_PROMPT,
+        prompts.BEAR_SYSTEM_PROMPT,
+        prompts.MANAGER_SYSTEM_PROMPT,
+    ]
+    for system_prompt in system_prompts:
+        assert "target_weight_pct" in system_prompt
+        assert "mil M" in system_prompt
+        assert 'sin añadir "=> N/A"' in system_prompt
+        assert "máximo 5 bullets" in system_prompt
+
+    manager = prompts.MANAGER_SYSTEM_PROMPT
+    assert "peso objetivo personal del inversor" in manager
+    assert "indícalo como N/A explícitamente" not in manager
+    assert (
+        'escribe literalmente\n"Sin evaluaciones previas registradas." '
+        'sin añadir "=> N/A"'
+        in manager
+    )
+
+
 def test_daily_without_material_event_short_circuits_to_ruido() -> None:
     snapshot = _load_snapshot("equity_us_complete.json")
     fake = FakeLLMClient(triage_material=False)

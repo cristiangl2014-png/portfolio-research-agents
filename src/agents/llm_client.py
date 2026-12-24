@@ -34,12 +34,16 @@ DEFAULT_BACKOFF_BASE = 0.5
 DEFAULT_BACKOFF_FACTOR = 2.0
 DEFAULT_MAX_BACKOFF = 30.0
 DEFAULT_JITTER = 0.25
+ERROR_BODY_SNIPPET_CHARS = 600
 
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
 GROQ_CHAT_COMPLETIONS_URL = "https://api.groq.com/openai/v1/chat/completions"
 OPENROUTER_CHAT_COMPLETIONS_URL = "https://openrouter.ai/api/v1/chat/completions"
 
 _FENCED_BLOCK_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.IGNORECASE | re.DOTALL)
+_DAILY_QUOTA_LIMIT_ZERO_RE = re.compile(
+    r"""limit["']?\s*:\s*0(?![\d.])""", re.IGNORECASE
+)
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -136,6 +140,17 @@ def _int_or_none(value: Any) -> int | None:
     if isinstance(value, float) and math.isfinite(value) and value.is_integer():
         return int(value)
     return None
+
+
+def _is_daily_quota_exhausted(body: str) -> bool:
+    """True si un cuerpo HTTP 429 evidencia cuota diaria agotada."""
+
+    if not body:
+        return False
+    lower = body.lower()
+    if "perday" in lower:
+        return True
+    return _DAILY_QUOTA_LIMIT_ZERO_RE.search(lower) is not None
 
 
 class LLMClient:
@@ -303,12 +318,57 @@ class LLMClient:
             return None
         return value
 
-    def _safe_snippet(self, response: httpx.Response) -> str:
+    @staticmethod
+    def _safe_response_text(response: httpx.Response) -> str:
         try:
-            text = response.text
+            return response.text
         except Exception:  # pragma: no cover - cuerpo defensivo
-            text = ""
-        return self._redact(text[:300]) if text else f"HTTP {response.status_code}"
+            return ""
+
+    def _safe_snippet(self, response: httpx.Response) -> str:
+        text = self._safe_response_text(response)
+        if not text:
+            return f"HTTP {response.status_code}"
+        return self._redact(text)[:ERROR_BODY_SNIPPET_CHARS]
+
+    @staticmethod
+    def _gemini_empty_diagnostics(data: dict[str, Any]) -> str:
+        """Resumen redactable de por qué Gemini devolvió texto vacío."""
+
+        candidates = data.get("candidates")
+        first = (
+            candidates[0]
+            if isinstance(candidates, list)
+            and candidates
+            and isinstance(candidates[0], dict)
+            else {}
+        )
+        finish_reason = first.get("finishReason")
+        block_reason = None
+        prompt_feedback = data.get("promptFeedback")
+        if isinstance(prompt_feedback, dict):
+            block_reason = prompt_feedback.get("blockReason")
+        if block_reason is None:
+            block_reason = data.get("blockReason")
+        usage_metadata = data.get("usageMetadata")
+        usage_summary: dict[str, Any] = {}
+        if isinstance(usage_metadata, dict):
+            for key, value in usage_metadata.items():
+                int_value = _int_or_none(value)
+                if int_value is not None:
+                    usage_summary[str(key)] = int_value
+                elif isinstance(value, str):
+                    usage_summary[str(key)] = value
+        usage_text = (
+            json.dumps(usage_summary, ensure_ascii=False, sort_keys=True)
+            if usage_summary
+            else "N/A"
+        )
+        return (
+            f"finishReason={finish_reason if finish_reason is not None else 'N/A'}; "
+            f"blockReason={block_reason if block_reason is not None else 'N/A'}; "
+            f"usageMetadata={usage_text}"
+        )
 
     def _build_request(
         self,
@@ -396,10 +456,11 @@ class LLMClient:
         if provider.name == "gemini":
             candidates = data.get("candidates")
             if not isinstance(candidates, list) or not candidates:
+                diagnostics = self._gemini_empty_diagnostics(data)
                 raise LLMProviderError(
                     self._redact(
                         f"Proveedor LLM '{provider.name}' devolvió una respuesta "
-                        "sin candidatos."
+                        f"sin candidatos. Diagnóstico Gemini: {diagnostics}"
                     ),
                     provider=provider.name,
                     status_code=response.status_code,
@@ -467,9 +528,16 @@ class LLMClient:
                 usage = mapped or None
 
         if not text.strip():
+            empty_detail = ""
+            if provider.name == "gemini":
+                empty_detail = (
+                    " Diagnóstico Gemini: "
+                    f"{self._gemini_empty_diagnostics(data)}"
+                )
             raise LLMProviderError(
                 self._redact(
                     f"Proveedor LLM '{provider.name}' devolvió texto vacío."
+                    f"{empty_detail}"
                 ),
                 provider=provider.name,
                 status_code=response.status_code,
@@ -544,6 +612,10 @@ class LLMClient:
             if 200 <= status < 300:
                 return self._parse_response(provider, response)
 
+            safe_body = self._safe_response_text(response)
+            daily_quota_exhausted = (
+                status == 429 and _is_daily_quota_exhausted(safe_body)
+            )
             detail = self._safe_snippet(response)
             retry_after = (
                 self._retry_after_seconds(response) if status == 429 else None
@@ -557,6 +629,14 @@ class LLMClient:
                 status_code=status,
                 retry_after=retry_after,
             )
+            if daily_quota_exhausted:
+                self._logger.warning(
+                    "Proveedor LLM '%s' respondió HTTP 429 con cuota diaria "
+                    "agotada; se omite el reintento y se pasa al siguiente "
+                    "proveedor de la cadena.",
+                    provider.name,
+                )
+                raise last_error from None
             retryable = status == 429 or 500 <= status < 600
             if retryable and attempt < self._max_retries:
                 if status == 429 and retry_after is not None:

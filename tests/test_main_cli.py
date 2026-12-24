@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import copy
+import io
 import json
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -20,6 +22,7 @@ from src.agents.schemas import (
 )
 from src.config import Settings
 from src.memory.store import MemoryStore
+from src.notify.formatter import format_payload
 
 FIXTURES = Path(__file__).parent / "fixtures" / "layer0"
 DUMMY_TELEGRAM_TOKEN = "123456:TEST-ONLY-DUMMY-TOKEN"
@@ -31,9 +34,31 @@ class _FakeLLMClient:
         *,
         triage_material: bool = True,
         manager_action: str = "VIGILAR",
+        manager_rationale: str = "Resumen de decisión de prueba.",
+        memory_comparison: str = "Sin historial previo.",
+        key_bull_points: list[str] | None = None,
+        key_bear_points: list[str] | None = None,
+        next_watchpoints: list[str] | None = None,
     ) -> None:
         self.triage_material = triage_material
         self.manager_action = manager_action
+        self.manager_rationale = manager_rationale
+        self.memory_comparison = memory_comparison
+        self.key_bull_points = (
+            list(key_bull_points)
+            if key_bull_points is not None
+            else ["Bull clave."]
+        )
+        self.key_bear_points = (
+            list(key_bear_points)
+            if key_bear_points is not None
+            else ["Bear clave."]
+        )
+        self.next_watchpoints = (
+            list(next_watchpoints)
+            if next_watchpoints is not None
+            else ["Observar próximos resultados."]
+        )
         self.calls: list[SimpleNamespace] = []
         self.closed = False
 
@@ -85,11 +110,11 @@ class _FakeLLMClient:
             parsed = ManagerDecision(
                 action=self.manager_action,
                 confidence="media",
-                rationale="Resumen de decisión de prueba.",
-                memory_comparison="Sin historial previo.",
-                next_watchpoints=["Observar próximos resultados."],
-                key_bull_points=["Bull clave."],
-                key_bear_points=["Bear clave."],
+                rationale=self.manager_rationale,
+                memory_comparison=self.memory_comparison,
+                next_watchpoints=list(self.next_watchpoints),
+                key_bull_points=list(self.key_bull_points),
+                key_bear_points=list(self.key_bear_points),
             )
         else:  # pragma: no cover
             raise AssertionError(f"schema no esperado: {schema}")
@@ -441,3 +466,248 @@ def test_missing_default_config_returns_error(
     captured = capsys.readouterr()
     assert rc == 2
     assert "--config" in captured.err
+
+
+def test_dry_run_preview_is_structured_html_without_raw_json(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    config_path = _write_config(tmp_path, [_position("EXUS", weight=60.0)])
+    settings = Settings.from_env(env={})
+    monkeypatch.setattr(main_module, "load_settings", lambda: settings)
+
+    def fake_fetch(ticker: str, asset_type: str, **kwargs: Any) -> dict[str, Any]:
+        bundle = _bundle_for(ticker, asset_type)
+        bundle["financials_period_end"] = "2026-06-30"
+        bundle["financials_basis"] = "fy"
+        bundle["reconciliation_warnings"] = [
+            "Discrepancia <EDGAR> vs yfinance"
+        ]
+        return bundle
+
+    monkeypatch.setattr(main_module, "fetch_ticker_bundle", fake_fetch)
+    fake_llm = _FakeLLMClient(
+        triage_material=True,
+        manager_action="PROFUNDIZAR",
+        manager_rationale="Resumen con <tag> y → seguro.",
+        memory_comparison=(
+            "Historial de MemoryStore: Sin evaluaciones previas registradas. "
+            "=> N/A"
+        ),
+        key_bull_points=[f"Bull clave {i}." for i in range(1, 8)],
+        key_bear_points=[f"Bear clave {i}." for i in range(1, 8)],
+        next_watchpoints=[f"Vigilar {i}." for i in range(1, 8)],
+    )
+    monkeypatch.setattr(main_module, "LLMClient", lambda **kwargs: fake_llm)
+
+    rc = main_module.main(
+        [
+            "--config",
+            str(config_path),
+            "--cadence",
+            "weekly",
+            "--tickers",
+            "EXUS",
+            "--dry-run",
+            "--skip-memory-write",
+            "--min-llm-interval",
+            "0",
+            "--memory-dir",
+            str(tmp_path / "memory"),
+            "--cache-dir",
+            str(tmp_path / "cache"),
+        ]
+    )
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "[DRY-RUN] Vista previa Telegram EXUS" in out
+    assert '{"accion"' not in out
+    assert re.search(r'\{\s*"', out) is None
+
+    assert "<b>Comité EXUS — weekly</b>" in out
+    assert "<b>Acción</b>: PROFUNDIZAR" in out
+    assert "<b>Confianza</b>: media" in out
+    assert "<b>Calidad datos</b>: partial" in out
+
+    assert "<b>Cifras Capa 0</b>" in out
+    assert "<b>Precio actual</b>: 100.00 USD" in out
+    assert "<b>DCF intrínseco</b>: 184.23 USD" in out
+    assert "<b>Upside DCF</b>: 84.23%" in out
+    assert "<b>Periodo financiero</b>: FY 2026-06-30" in out
+    assert "<b>Peso objetivo</b>: 60.0%" in out
+
+    assert "<b>Resumen</b>" in out
+    assert "Resumen con &lt;tag&gt; y → seguro." in out
+    assert "<b>A favor (Bull)</b>" in out
+    assert "<b>En contra (Bear)</b>" in out
+    for index in range(1, 6):
+        assert f"Bull clave {index}." in out
+        assert f"Bear clave {index}." in out
+    assert "Bull clave 6." not in out
+    assert "Bear clave 6." not in out
+
+    assert "<b>Memoria previa</b>" in out
+    assert "Sin evaluaciones previas registradas." in out
+    assert "=> N/A" not in out
+
+    assert "<b>Próximos puntos a vigilar</b>" in out
+    for index in range(1, 6):
+        assert f"Vigilar {index}." in out
+    assert "Vigilar 6." not in out
+
+    assert "<b>Alertas / faltantes</b>" in out
+    assert "Discrepancia &lt;EDGAR&gt; vs yfinance" in out
+    assert "short_term_investments ausente" in out
+    assert "<b>Campos faltantes</b>" in out
+    assert "llm_calls=5" in out
+    assert "proveedores=fake" in out
+    assert "modelos=fake-model" in out
+
+
+def test_dry_run_etf_preview_shows_ter_yield_and_na_dcf(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    config_path = _write_config(
+        tmp_path,
+        [_position("CSPX.L", asset_type="etf", weight=25.0)],
+    )
+    monkeypatch.setattr(
+        main_module, "load_settings", lambda: Settings.from_env(env={})
+    )
+    etf_bundle = json.loads(
+        (FIXTURES / "etf_sample.json").read_text(encoding="utf-8")
+    )
+    etf_bundle["ticker"] = "CSPX.L"
+    etf_bundle["etf_metrics"]["aum"] = None
+
+    monkeypatch.setattr(
+        main_module,
+        "fetch_ticker_bundle",
+        lambda ticker, asset_type, **kwargs: copy.deepcopy(etf_bundle),
+    )
+    fake_llm = _FakeLLMClient(
+        triage_material=True,
+        manager_action="VIGILAR",
+        key_bull_points=["Diversificación amplia."],
+        key_bear_points=["Concentración en tecnológicas."],
+    )
+    monkeypatch.setattr(main_module, "LLMClient", lambda **kwargs: fake_llm)
+
+    rc = main_module.main(
+        [
+            "--config",
+            str(config_path),
+            "--cadence",
+            "weekly",
+            "--tickers",
+            "CSPX.L",
+            "--dry-run",
+            "--skip-memory-write",
+            "--min-llm-interval",
+            "0",
+            "--memory-dir",
+            str(tmp_path / "memory"),
+            "--cache-dir",
+            str(tmp_path / "cache"),
+        ]
+    )
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert '{"accion"' not in out
+    assert "<b>Precio actual</b>: 620.50 USD" in out
+    assert "<b>DCF intrínseco</b>: N/A" in out
+    assert "<b>Upside DCF</b>: N/A" in out
+    assert "<b>TER</b>: 0.07%" in out
+    assert "<b>Yield</b>: 0.00%" in out
+    assert "Periodo financiero" not in out
+    assert "<b>Peso objetivo</b>: 25.0%" in out
+    assert "<b>Alertas / faltantes</b>" in out
+    assert "<b>Campos faltantes</b>: etf_metrics.aum" in out
+
+
+def test_main_tolerates_stream_without_reconfigure_and_unicode_arrow(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    config_path = _write_config(tmp_path, [_position("EXUS")])
+    monkeypatch.setattr(
+        main_module, "load_settings", lambda: Settings.from_env(env={})
+    )
+    monkeypatch.setattr(
+        main_module,
+        "fetch_ticker_bundle",
+        lambda ticker, asset_type, **kwargs: _bundle_for(ticker, asset_type),
+    )
+    fake_llm = _FakeLLMClient(
+        manager_action="VIGILAR",
+        manager_rationale="Análisis con → y acentos: ñ á é.",
+    )
+    monkeypatch.setattr(main_module, "LLMClient", lambda **kwargs: fake_llm)
+
+    out = io.StringIO()
+    err = io.StringIO()
+    assert not hasattr(out, "reconfigure")
+    monkeypatch.setattr(main_module.sys, "stdout", out)
+    monkeypatch.setattr(main_module.sys, "stderr", err)
+
+    rc = main_module.main(
+        [
+            "--config",
+            str(config_path),
+            "--dry-run",
+            "--skip-memory-write",
+            "--tickers",
+            "EXUS",
+            "--min-llm-interval",
+            "0",
+            "--memory-dir",
+            str(tmp_path / "memory"),
+            "--cache-dir",
+            str(tmp_path / "cache"),
+        ]
+    )
+    assert rc == 0
+    assert "→" in out.getvalue()
+    assert "ñ á é" in out.getvalue()
+    assert err.getvalue() == ""
+
+
+def test_reconfigure_stdio_utf8_sets_utf8_replace_on_both_streams(
+    monkeypatch,
+) -> None:
+    class _ReconfigurableStream(io.StringIO):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls: list[dict[str, str]] = []
+
+        def reconfigure(self, **kwargs: str) -> None:
+            self.calls.append(kwargs)
+
+    out = _ReconfigurableStream()
+    err = _ReconfigurableStream()
+    monkeypatch.setattr(main_module.sys, "stdout", out)
+    monkeypatch.setattr(main_module.sys, "stderr", err)
+
+    main_module._reconfigure_stdio_utf8()
+
+    assert out.calls == [{"encoding": "utf-8", "errors": "replace"}]
+    assert err.calls == [{"encoding": "utf-8", "errors": "replace"}]
+
+
+def test_formatter_notification_mapping_message_is_not_raw_json() -> None:
+    chunks = format_payload(
+        {
+            "title": "Comité EXUS",
+            "messages": [
+                {"accion": "PROFUNDIZAR", "precio": None, "nota": "<b>riesgo</b>"}
+            ],
+        }
+    )
+    text = "\n".join(chunks)
+    assert '{"accion"' not in text
+    assert "<b>accion</b>: PROFUNDIZAR" in text
+    assert "<b>precio</b>: N/A" in text
+    assert "&lt;b&gt;riesgo&lt;/b&gt;" in text

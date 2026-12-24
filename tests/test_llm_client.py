@@ -365,3 +365,223 @@ def test_min_interval_seconds_between_sequential_calls() -> None:
     assert sleeps == [2.5]
     assert client.generate_text("s", "u").text == "ok 3"
     assert sleeps == [2.5, 2.5]
+
+
+def test_gemini_empty_text_error_includes_finish_reason_and_usage_metadata() -> None:
+    body = {
+        "candidates": [
+            {
+                "content": {
+                    "parts": [{"thought": True, "text": "razonamiento interno"}],
+                    "role": "model",
+                },
+                "finishReason": "MAX_TOKENS",
+            }
+        ],
+        "usageMetadata": {
+            "promptTokenCount": 11,
+            "candidatesTokenCount": 0,
+            "thoughtsTokenCount": 2048,
+            "totalTokenCount": 2059,
+        },
+    }
+    client = LLMClient(
+        [_provider("gemini", "test-gemini-model", GEMINI_KEY)],
+        max_retries=0,
+        jitter=0.0,
+        sleeper=lambda _: None,
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, json=body)
+        ),
+    )
+    with pytest.raises(LLMAllProvidersError) as excinfo:
+        client.generate_text("sys", "usr")
+
+    message = str(excinfo.value.errors[0])
+    assert "devolvió texto vacío" in message
+    assert "finishReason=MAX_TOKENS" in message
+    assert "blockReason=N/A" in message
+    assert '"thoughtsTokenCount": 2048' in message
+    assert '"candidatesTokenCount": 0' in message
+    assert '"promptTokenCount": 11' in message
+    assert GEMINI_KEY not in message
+
+
+def test_gemini_without_candidates_includes_block_reason_diagnostics() -> None:
+    body = {
+        "promptFeedback": {"blockReason": "SAFETY"},
+        "usageMetadata": {"promptTokenCount": 7},
+    }
+    client = LLMClient(
+        [_provider("gemini", "test-gemini-model", GEMINI_KEY)],
+        max_retries=0,
+        jitter=0.0,
+        sleeper=lambda _: None,
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, json=body)
+        ),
+    )
+    with pytest.raises(LLMAllProvidersError) as excinfo:
+        client.generate_text("sys", "usr")
+
+    message = str(excinfo.value.errors[0])
+    assert "sin candidatos" in message
+    assert "finishReason=N/A" in message
+    assert "blockReason=SAFETY" in message
+    assert '"promptTokenCount": 7' in message
+    assert GEMINI_KEY not in message
+
+
+def test_http_error_snippet_keeps_600_redacted_chars() -> None:
+    body = (
+        ("A" * 350)
+        + "MAS_ALLA_DE_300_"
+        + ("B" * 150)
+        + GEMINI_KEY
+        + ("C" * 100)
+        + "HIDDEN_FUERA_600"
+    )
+    client = LLMClient(
+        [_provider("gemini", "test-gemini-model", GEMINI_KEY)],
+        max_retries=0,
+        jitter=0.0,
+        sleeper=lambda _: None,
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(400, text=body)
+        ),
+    )
+    with pytest.raises(LLMAllProvidersError) as excinfo:
+        client.generate_text("sys", "usr")
+
+    message = str(excinfo.value.errors[0])
+    assert "MAS_ALLA_DE_300_" in message
+    assert "***REDACTED***" in message
+    assert GEMINI_KEY not in message
+    assert "HIDDEN_FUERA_600" not in message
+    snippet = message.split("HTTP 400: ", 1)[1]
+    assert len(snippet) <= 600
+
+
+@pytest.mark.parametrize(
+    "error_body",
+    [
+        {
+            "error": {
+                "code": 429,
+                "message": "Resource exhausted",
+                "details": [
+                    {
+                        "violations": [
+                            {
+                                "quotaId": (
+                                    "GenerateRequestsPerDayPerProjectPerModel-"
+                                    "FreeTier"
+                                )
+                            }
+                        ]
+                    }
+                ],
+            }
+        },
+        {
+            "error": {
+                "code": 429,
+                "message": "Quota limit",
+                "details": [
+                    {
+                        "violations": [
+                            {
+                                "quotaId": "GenerateRequestsPerMinute",
+                                "limit": 0,
+                            }
+                        ]
+                    }
+                ],
+            }
+        },
+    ],
+)
+def test_daily_quota_429_fast_fails_to_groq_without_retries(
+    error_body: dict,
+) -> None:
+    hosts: list[str] = []
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+        if request.url.host == "generativelanguage.googleapis.com":
+            return httpx.Response(
+                429,
+                headers={"Retry-After": "30"},
+                json=error_body,
+            )
+        assert request.url.host == "api.groq.com"
+        return httpx.Response(200, json=_openai_body("ok groq"))
+
+    client = LLMClient(
+        [
+            _provider("gemini", "test-gemini-model", GEMINI_KEY),
+            _provider("groq", "test-groq-model", GROQ_KEY),
+        ],
+        max_retries=3,
+        backoff_base=0.5,
+        backoff_factor=2.0,
+        jitter=0.0,
+        sleeper=sleeps.append,
+        transport=httpx.MockTransport(handler),
+    )
+    response = client.generate_text("sys", "usr")
+
+    assert response.provider == "groq"
+    assert response.text == "ok groq"
+    assert hosts == [
+        "generativelanguage.googleapis.com",
+        "api.groq.com",
+    ]
+    assert sleeps == []
+
+
+def test_transient_per_minute_429_still_retries_and_recovers() -> None:
+    sleeps: list[float] = []
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(
+                429,
+                headers={"Retry-After": "1"},
+                json={
+                    "error": {
+                        "code": 429,
+                        "message": "PerMinute quota",
+                        "details": [
+                            {
+                                "violations": [
+                                    {
+                                        "quotaId": (
+                                            "GenerateRequestsPerMinute"
+                                            "PerProjectPerModel"
+                                        )
+                                    }
+                                ]
+                            }
+                        ],
+                    }
+                },
+            )
+        return httpx.Response(200, json=_gemini_body("recuperado"))
+
+    client = LLMClient(
+        [_provider("gemini", "test-gemini-model", GEMINI_KEY)],
+        max_retries=1,
+        jitter=0.0,
+        sleeper=sleeps.append,
+        transport=httpx.MockTransport(handler),
+    )
+    response = client.generate_text("s", "u")
+
+    assert response.text == "recuperado"
+    assert calls == 2
+    assert sleeps == [1.0]

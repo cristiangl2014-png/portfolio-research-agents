@@ -16,8 +16,8 @@ from __future__ import annotations
 import argparse
 import logging
 import math
+import re
 import sys
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -37,7 +37,12 @@ from src.config import (
 )
 from src.data.router import fetch_ticker_bundle
 from src.memory.store import MemoryEntry, MemoryStore
-from src.notify.formatter import format_payload
+from src.notify.formatter import (
+    NA_VALUE,
+    TELEGRAM_MAX_MESSAGE_LENGTH,
+    escape_html,
+    split_html_message,
+)
 from src.notify.telegram import TelegramClient, TelegramError
 from src.quant.schemas import TickerSnapshot
 from src.quant.snapshot import build_snapshot
@@ -50,6 +55,28 @@ DEFAULT_CADENCE = "weekly"
 DEFAULT_MIN_LLM_INTERVAL = 4.0
 DEFAULT_MEMORY_DIR = Path("memory")
 DEFAULT_CACHE_DIR = Path("data/cache")
+MEMORY_EMPTY_TEXT = "Sin evaluaciones previas registradas."
+_MEMORY_ARROW_NA_RE = re.compile(
+    r"\s*(?:=>|->|=&gt;|→)\s*N/A\b\.?",
+    re.IGNORECASE,
+)
+
+
+def _reconfigure_stdio_utf8() -> None:
+    """Reconfigura stdout/stderr a UTF-8 tolerante si el stream lo permite.
+
+    Evita ``UnicodeEncodeError`` en consolas Windows cp1252 y tolera streams
+    de pytest/``StringIO`` que no implementan ``reconfigure``.
+    """
+
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if not callable(reconfigure):
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            continue
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -250,43 +277,205 @@ def _report_summary_line(report: CommitteeReport) -> str:
     )
 
 
-def _build_notification_payload(
+def _format_decimal(value: Any, decimals: int = 2) -> str:
+    if value is None or isinstance(value, bool):
+        return NA_VALUE
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return NA_VALUE
+    if not math.isfinite(number):
+        return NA_VALUE
+    return f"{number:.{decimals}f}"
+
+
+def _format_amount(value: Any, currency: Any, decimals: int = 2) -> str:
+    text = _format_decimal(value, decimals)
+    if text == NA_VALUE:
+        return NA_VALUE
+    ccy = str(currency).strip() if currency is not None else ""
+    return f"{text} {ccy}" if ccy else text
+
+
+def _format_pct(value: Any, decimals: int = 2) -> str:
+    text = _format_decimal(value, decimals)
+    return NA_VALUE if text == NA_VALUE else f"{text}%"
+
+
+def _format_financials_period(metadata: Any) -> str:
+    basis = metadata.financials_basis
+    period = metadata.financials_period_end
+    basis_text = str(basis).strip().upper() if basis else ""
+    period_text = str(period).strip() if period else ""
+    if basis_text and period_text:
+        return f"{basis_text} {period_text}"
+    return basis_text or period_text or NA_VALUE
+
+
+def _clean_memory_comparison(value: Any) -> str:
+    if value is None:
+        return NA_VALUE
+    text = str(value).strip()
+    if not text:
+        return NA_VALUE
+    text = _MEMORY_ARROW_NA_RE.sub("", text).strip()
+    if MEMORY_EMPTY_TEXT in text:
+        return MEMORY_EMPTY_TEXT
+    return text or NA_VALUE
+
+
+def _bullet_lines(items: Sequence[Any] | None, *, limit: int) -> list[str]:
+    rendered: list[str] = []
+    for item in list(items or [])[:limit]:
+        text = str(item).strip() if item is not None else ""
+        if text:
+            rendered.append(f"• {escape_html(text)}")
+    return rendered or ["• Ninguno"]
+
+
+def _format_telegram_report_messages(
     report: CommitteeReport,
+    snapshot: TickerSnapshot,
     *,
-    dry_run: bool,
-) -> dict[str, Any]:
+    target_weight_pct: float | None,
+) -> list[str]:
+    """Genera la vista previa HTML estructurada y escueta para Telegram móvil."""
+
     decision = report.manager_decision
-    message = {
-        "ticker": report.ticker,
-        "accion": report.action,
-        "confianza": decision.confidence if decision is not None else "N/A",
-        "calidad_datos": report.data_quality,
-        "campos_faltantes": report.missing_fields or "Ninguno",
-        "resumen": decision.rationale if decision is not None else report.error or "N/A",
-        "comparacion_memoria": (
-            decision.memory_comparison if decision is not None else "N/A"
-        ),
-        "puntos_clave_bull": (
-            decision.key_bull_points if decision is not None else []
-        ),
-        "puntos_clave_bear": (
-            decision.key_bear_points if decision is not None else []
-        ),
-        "siguientes_observaciones": (
-            decision.next_watchpoints if decision is not None else []
-        ),
-        "llamadas_llm": report.llm_calls,
-        "proveedores_usados": report.providers_used or "N/A",
-        "modelos_usados": report.models_used or "N/A",
-    }
-    return {
-        "title": f"Comité {report.ticker} — {report.cadence}",
-        "run_mode": "dry_run" if dry_run else "live",
-        "generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-        "messages": [message],
-        "warnings": list(report.metadata.reconciliation_warnings),
-        "failed_tickers": [],
-    }
+    dcf = snapshot.dcf
+    trading_currency = snapshot.currencies.trading_currency
+    dcf_currency = (
+        dcf.currency
+        if dcf is not None and dcf.currency
+        else trading_currency
+    )
+    intrinsic = dcf.intrinsic_value_per_share if dcf is not None else None
+    upside_pct = (
+        dcf.assumptions.upside_pct
+        if dcf is not None and dcf.assumptions is not None
+        else None
+    )
+
+    lines: list[str] = [
+        f"<b>Comité {escape_html(report.ticker)} — {escape_html(report.cadence)}</b>",
+        f"• <b>Acción</b>: {escape_html(report.action)}",
+        "• <b>Confianza</b>: "
+        f"{escape_html(decision.confidence if decision is not None else NA_VALUE)}",
+        f"• <b>Calidad datos</b>: {escape_html(report.data_quality)}",
+        "",
+        "<b>Cifras Capa 0</b>",
+        "• <b>Precio actual</b>: "
+        f"{escape_html(_format_amount(snapshot.market.current_price, trading_currency))}",
+        "• <b>DCF intrínseco</b>: "
+        f"{escape_html(_format_amount(intrinsic, dcf_currency))}",
+        f"• <b>Upside DCF</b>: {escape_html(_format_pct(upside_pct))}",
+    ]
+
+    if snapshot.metadata.asset_type == "etf":
+        etf = snapshot.etf_metrics
+        ter = etf.expense_ratio_pct if etf is not None else None
+        yield_pct = etf.yield_pct if etf is not None else None
+        lines.append(f"• <b>TER</b>: {escape_html(_format_pct(ter))}")
+        lines.append(
+            f"• <b>Yield</b>: {escape_html(_format_pct(yield_pct))}"
+        )
+    else:
+        lines.append(
+            "• <b>Periodo financiero</b>: "
+            f"{escape_html(_format_financials_period(snapshot.metadata))}"
+        )
+
+    lines.append(
+        f"• <b>Peso objetivo</b>: {escape_html(_format_pct(target_weight_pct, 1))}"
+    )
+
+    rationale = (
+        decision.rationale
+        if decision is not None
+        else (report.error or NA_VALUE)
+    )
+    summary_text = str(rationale).strip() or NA_VALUE
+    lines.extend(["", "<b>Resumen</b>", escape_html(summary_text)])
+
+    bull_points = decision.key_bull_points if decision is not None else []
+    bear_points = decision.key_bear_points if decision is not None else []
+    lines.extend(
+        ["", "<b>A favor (Bull)</b>", *_bullet_lines(bull_points, limit=5)]
+    )
+    lines.extend(
+        ["", "<b>En contra (Bear)</b>", *_bullet_lines(bear_points, limit=5)]
+    )
+
+    memory_value = (
+        decision.memory_comparison if decision is not None else NA_VALUE
+    )
+    lines.extend(
+        [
+            "",
+            "<b>Memoria previa</b>",
+            escape_html(_clean_memory_comparison(memory_value)),
+        ]
+    )
+
+    watchpoints = decision.next_watchpoints if decision is not None else []
+    lines.extend(
+        [
+            "",
+            "<b>Próximos puntos a vigilar</b>",
+            *_bullet_lines(watchpoints, limit=5),
+        ]
+    )
+
+    reconciliation_warnings = list(snapshot.metadata.reconciliation_warnings)
+    dcf_warnings = list(dcf.warnings) if dcf is not None else []
+    missing_fields = (
+        list(snapshot.missing_fields)
+        if snapshot.missing_fields
+        else list(report.missing_fields)
+    )
+    alert_lines: list[str] = []
+    for warning in reconciliation_warnings:
+        text = str(warning).strip()
+        if text:
+            alert_lines.append(
+                f"• <b>Reconciliación</b>: {escape_html(text)}"
+            )
+    for warning in dcf_warnings:
+        text = str(warning).strip()
+        if text:
+            alert_lines.append(f"• <b>DCF</b>: {escape_html(text)}")
+    if missing_fields:
+        alert_lines.append(
+            "• <b>Campos faltantes</b>: "
+            f"{escape_html(', '.join(str(item) for item in missing_fields))}"
+        )
+    if alert_lines:
+        lines.extend(["", "<b>Alertas / faltantes</b>", *alert_lines])
+
+    providers = (
+        ", ".join(str(item) for item in report.providers_used)
+        if report.providers_used
+        else NA_VALUE
+    )
+    models = (
+        ", ".join(str(item) for item in report.models_used)
+        if report.models_used
+        else NA_VALUE
+    )
+    lines.extend(
+        [
+            "",
+            f"• <b>LLM</b>: llm_calls={report.llm_calls} | "
+            f"proveedores={escape_html(providers)} | "
+            f"modelos={escape_html(models)}",
+        ]
+    )
+
+    rendered = "\n".join(lines).strip()
+    return split_html_message(
+        rendered,
+        max_length=TELEGRAM_MAX_MESSAGE_LENGTH,
+    )
 
 
 def _send_telegram_messages(settings: Settings, chunks: Sequence[str]) -> list[dict[str, Any]]:
@@ -330,6 +519,7 @@ def _write_memory_entry(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    _reconfigure_stdio_utf8()
     parser = build_parser()
     args = parser.parse_args(argv)
 
@@ -472,8 +662,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 continue
 
-            payload = _build_notification_payload(report, dry_run=args.dry_run)
-            chunks = format_payload(payload)
+            chunks = _format_telegram_report_messages(
+                report,
+                snapshot,
+                target_weight_pct=position.target_weight_pct,
+            )
             if args.dry_run:
                 print(
                     f"[DRY-RUN] Vista previa Telegram {report.ticker} "
