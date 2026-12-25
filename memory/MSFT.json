@@ -1,0 +1,25 @@
+[
+  {
+    "ticker": "MSFT",
+    "recorded_at_utc": "2026-12-25T21:08:18.078271Z",
+    "cadence": "weekly",
+    "action": "VIGILAR",
+    "thesis_summary": "No existen eventos materiales en noticias ni deterioro operativo en el ejercicio fiscal cerrado el 30 de junio de 2026 que justifiquen modificar la tesis ni el peso objetivo personal del 6,5 % en cartera. Aunque el DCF arroja un valor intrínseco de 151,09 USD (potencial de -67,62 % y margen de seguridad de -208,84 %) y un rendimiento de FCF del 1,93 %, el modelo está fuertemente condicionado por un CapEx atípico del 63,38 % del flujo operativo, mientras que el PER forward de 19,28 veces, EV/EBITDA de 17,78 veces, margen bruto del 67,94 % y margen operativo del 46,78 % muestran un perfil mucho más equilibrado. Corresponde vigilar la disciplina de CapEx y la monetización de IA sin sobre-reaccionar a ruido diario, verificando además las cifras más recientes y las discrepancias contables detectadas.",
+    "key_bull_points": [
+      "Ingresos de 331,84 mil M USD (+17,79 %) y beneficio neto de 133,75 mil M USD (+31,34 %) en el ejercicio cerrado el 30 de junio de 2026.",
+      "Márgenes sobresalientes (bruto 67,94 %, operativo 46,78 % y neto 40,31 %) con ROE del 30,23 %.",
+      "Balance sólido con caja neta positiva de 20,02 mil M USD (76,84 mil M USD en caja e inversiones frente a 56,83 mil M USD de deuda en EDGAR)."
+    ],
+    "key_bear_points": [
+      "CapEx de 115,95 mil M USD (63,38 % del flujo operativo de 182,94 mil M USD), que comprime el FCF a 66,99 mil M USD y su rendimiento a 1,93 %.",
+      "Exigencia del DCF: cotización de 466,63 USD frente a un valor intrínseco de 151,09 USD (potencial de -67,62 %, margen de seguridad de -208,84 %, con WACC de 10,31 %).",
+      "Faltan métricas TTM actualizadas y persisten discrepancias entre EDGAR y Yahoo Finance (57,6 % en deuda y 16,1 % en caja)."
+    ],
+    "dcf_intrinsic": 151.0924,
+    "price_at_review": 466.63,
+    "data_quality": "complete",
+    "missing_fields": [],
+    "llm_provider_used": "gemini",
+    "llm_model_used": "gemini-helium"
+  }
+]
