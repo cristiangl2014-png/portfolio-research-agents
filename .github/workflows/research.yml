@@ -35,6 +35,9 @@ concurrency:
   group: research-pipeline
   cancel-in-progress: false
 
+env:
+  GIT_DEFAULT_HASH: sha256
+
 jobs:
   research:
     runs-on: ubuntu-latest
