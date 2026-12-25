@@ -1,4 +1,5 @@
 # Watchlist versionada del Scout (solo tickers, tesis/disparador y metadatos; sin pesos ni secretos).
+# Scout automático desactivado temporalmente por cuota: activar con active: true cuando se requiera.
 watchlist:
   - ticker: "ADSK"
     name: "Autodesk"
@@ -6,6 +7,7 @@ watchlist:
     region: "US"
     exchange: "NASDAQ"
     thesis_notes: "CAD/BIM con foso recurrente; disparador: corrección de múltiplo con ingresos recurrentes intactos."
+    active: false
 
   - ticker: "VRT"
     name: "Vertiv"
@@ -13,6 +15,7 @@ watchlist:
     region: "US"
     exchange: "NYSE"
     thesis_notes: "Potencia y refrigeración para datacenter; disparador: pullback con márgenes operativos intactos."
+    active: false
 
   - ticker: "ETN"
     name: "Eaton"
@@ -20,6 +23,7 @@ watchlist:
     region: "US"
     exchange: "NYSE"
     thesis_notes: "Electrificación industrial; disparador: múltiplo razonable frente a crecimiento orgánico."
+    active: false
 
   - ticker: "ADBE"
     name: "Adobe"
@@ -27,6 +31,7 @@ watchlist:
     region: "US"
     exchange: "NASDAQ"
     thesis_notes: "SaaS creativo con marca fuerte; disparador: la IA refuerza retención y poder de precios."
+    active: false
 
   - ticker: "CPRT"
     name: "Copart"
@@ -34,6 +39,7 @@ watchlist:
     region: "US"
     exchange: "NASDAQ"
     thesis_notes: "Subastas físicas de vehículos; disparador: caída cíclica con ventaja de red y terrenos intactos."
+    active: false
 
   - ticker: "SU.PA"
     name: "Schneider Electric"
@@ -41,6 +47,7 @@ watchlist:
     region: "FR"
     exchange: "EURONEXT"
     thesis_notes: "Electrificación y automatización; disparador: descuento en DCF manteniendo ROIC."
+    active: false
 
   - ticker: "MC.PA"
     name: "LVMH"
@@ -48,6 +55,7 @@ watchlist:
     region: "FR"
     exchange: "EURONEXT"
     thesis_notes: "Lujo global con marca duradera; disparador: compresión cíclica sin dañar la marca."
+    active: false
 
   - ticker: "NOVO-B.CO"
     name: "Novo Nordisk"
@@ -55,6 +63,7 @@ watchlist:
     region: "DK"
     exchange: "CSE"
     thesis_notes: "Farma de calidad; disparador: corrección con pipeline intacto."
+    active: false
 
   - ticker: "BN"
     name: "Brookfield Corporation"
@@ -62,3 +71,4 @@ watchlist:
     region: "CA"
     exchange: "NYSE"
     thesis_notes: "Activos reales y gestión alternativa; disparador: descuento frente a valor intrínseco."
+    active: false

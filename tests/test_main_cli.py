@@ -16,6 +16,7 @@ import yaml
 from src import main as main_module
 from src.agents.llm_client import LLMAllProvidersError, LLMResponse
 from src.agents.schemas import (
+    CommitteeReport,
     DebateArgument,
     FundamentalAnalysisOutput,
     ManagerDecision,
@@ -24,6 +25,7 @@ from src.agents.schemas import (
 from src.config import Settings
 from src.memory.store import MemoryStore
 from src.notify.formatter import format_payload
+from src.quant.snapshot import build_snapshot
 
 FIXTURES = Path(__file__).parent / "fixtures" / "layer0"
 DUMMY_TELEGRAM_TOKEN = "123456:TEST-ONLY-DUMMY-TOKEN"
@@ -203,6 +205,46 @@ def _bundle_for(ticker: str, asset_type: str = "equity_us") -> dict[str, Any]:
     return bundle
 
 
+def _extract_preview(out: str) -> str:
+    """Extrae solo el bloque de vista previa Telegram del stdout CLI."""
+
+    lines = out.splitlines()
+    preview_lines: list[str] = []
+    in_preview = False
+    for line in lines:
+        if line.startswith("[DRY-RUN] Vista previa Telegram"):
+            in_preview = True
+            continue
+        if in_preview:
+            if re.match(r"^[^\n<]+: accion=", line):
+                break
+            preview_lines.append(line)
+    return "\n".join(preview_lines)
+
+
+def _write_models_yaml(tmp_path: Path, *, risk_free_map: dict[str, float]) -> Path:
+    data = {
+        "risk_free_rate_by_currency": risk_free_map,
+        "roles": {
+            "bulk": [{"provider": "gemini", "model": "test-bulk-model"}],
+            "critical": [{"provider": "gemini", "model": "test-critical-model"}],
+        },
+        "node_roles": {
+            "triage_news": "bulk",
+            "fundamental_analyst": "bulk",
+            "debate_bull": "bulk",
+            "debate_bear": "critical",
+            "manager": "critical",
+        },
+    }
+    path = tmp_path / "models.test.yaml"
+    path.write_text(
+        yaml.safe_dump(data, sort_keys=False, allow_unicode=True),
+        encoding="utf-8",
+    )
+    return path
+
+
 def test_skip_llm_prints_layer0_table_without_llm_or_memory(
     tmp_path: Path,
     monkeypatch,
@@ -260,6 +302,7 @@ def test_dry_run_formats_preview_writes_memory_and_never_calls_telegram(
     tmp_path: Path,
     monkeypatch,
     capsys,
+    caplog,
 ) -> None:
     config_path = _write_config(tmp_path, [_position("EXUS")])
     settings = Settings.from_env(
@@ -285,29 +328,41 @@ def test_dry_run_formats_preview_writes_memory_and_never_calls_telegram(
     monkeypatch.setattr(main_module, "TelegramClient", _ExplodingTelegram)
     memory_dir = tmp_path / "memory"
 
-    rc = main_module.main(
-        [
-            "--config",
-            str(config_path),
-            "--cadence",
-            "weekly",
-            "--tickers",
-            "EXUS",
-            "--dry-run",
-            "--single-model",
-            "--min-llm-interval",
-            "0",
-            "--memory-dir",
-            str(memory_dir),
-            "--cache-dir",
-            str(tmp_path / "cache"),
-        ]
-    )
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="src.main"):
+        rc = main_module.main(
+            [
+                "--config",
+                str(config_path),
+                "--cadence",
+                "weekly",
+                "--tickers",
+                "EXUS",
+                "--dry-run",
+                "--single-model",
+                "--min-llm-interval",
+                "0",
+                "--memory-dir",
+                str(memory_dir),
+                "--cache-dir",
+                str(tmp_path / "cache"),
+            ]
+        )
     captured = capsys.readouterr()
     assert rc == 0
     assert "[DRY-RUN] Vista previa Telegram EXUS" in captured.out
     assert "accion=PROFUNDIZAR" in captured.out
     assert "<b>" in captured.out  # vista previa HTML del formatter
+    preview = _extract_preview(captured.out)
+    assert "llm_calls" not in preview
+    assert "proveedores=" not in preview
+    assert "modelos=" not in preview
+    assert any(
+        "llm_calls=5" in record.getMessage()
+        and "proveedores=fake" in record.getMessage()
+        and "modelos=fake-model" in record.getMessage()
+        for record in caplog.records
+    )
     assert DUMMY_TELEGRAM_TOKEN not in captured.out
     assert DUMMY_TELEGRAM_TOKEN not in captured.err
     assert len(fake_llm.calls) == 5  # fundamental + triage + bull + bear + manager
@@ -318,6 +373,8 @@ def test_dry_run_formats_preview_writes_memory_and_never_calls_telegram(
     assert len(history) == 1
     assert history[0].action == "PROFUNDIZAR"
     assert history[0].thesis_summary
+    assert history[0].llm_provider_used == "fake"
+    assert history[0].llm_model_used == "fake-model"
 
 
 def test_ruido_is_suppressed_in_telegram_by_default_and_sent_with_flag(
@@ -526,56 +583,57 @@ def test_dry_run_preview_is_structured_html_without_raw_json(
         ]
     )
     out = capsys.readouterr().out
+    preview = _extract_preview(out)
     assert rc == 0
     assert "[DRY-RUN] Vista previa Telegram EXUS" in out
-    assert '{"accion"' not in out
-    assert re.search(r'\{\s*"', out) is None
+    assert '{"accion"' not in preview
+    assert re.search(r'\{\s*"', preview) is None
 
-    assert "<b>Comité EXUS — weekly</b>" in out
-    assert "<b>Acción</b>: PROFUNDIZAR" in out
-    assert "<b>Confianza</b>: media" in out
-    assert "<b>Calidad datos</b>: partial" in out
+    assert "🟡 <b>EXUS · Profundizar</b>" in preview
+    assert "Semanal · Confianza media · Datos parciales" in preview
+    assert "<b>Calidad datos</b>" not in preview
+    assert "<b>Cifras Capa 0</b>" not in preview
+    assert "• Precio: 100,00 USD | DCF: 184,23 USD (84,2 %)" in preview
+    assert "• Supuestos: WACC 9,0 % · crec. 8,0 % → 2,5 %" in preview
+    assert re.search(r"• PER fwd: \d+,\dx \| EV/EBITDA: \d+,\dx \| FCF yield: \d+,\d %", preview)
+    assert "• Deuda neta: +150,00 M USD | Peso: 60,0 %" in preview
 
-    assert "<b>Cifras Capa 0</b>" in out
-    assert "<b>Precio actual</b>: 100,00 USD" in out
-    assert "<b>DCF intrínseco</b>: 184,23 USD" in out
-    assert "<b>Upside DCF</b>: 84,23%" in out
-    assert "<b>Periodo financiero</b>: FY 2026-06-30" in out
-    assert "<b>Peso objetivo</b>: 60,0%" in out
+    assert "<b>Lectura</b>" in preview
+    assert "Resumen con &lt;tag&gt; y → seguro." in preview
+    assert "<b>A favor</b>" in preview
+    assert "<b>En contra</b>" in preview
+    for index in range(1, 4):
+        assert f"Bull clave {index}." in preview
+        assert f"Bear clave {index}." in preview
+    assert "Bull clave 4." not in preview
+    assert "Bear clave 4." not in preview
+    assert re.search(r"•[^\n]*\n\n•", preview) is None
 
-    assert "<b>Resumen</b>" in out
-    assert "Resumen con &lt;tag&gt; y → seguro." in out
-    assert "<b>A favor (Bull)</b>" in out
-    assert "<b>En contra (Bear)</b>" in out
-    for index in range(1, 6):
-        assert f"Bull clave {index}." in out
-        assert f"Bear clave {index}." in out
-    assert "Bull clave 6." not in out
-    assert "Bear clave 6." not in out
+    assert "<b>Vs. revisión anterior</b>" not in preview
+    assert "Sin evaluaciones previas registradas." not in preview
+    assert "=> N/A" not in preview
 
-    assert "<b>Memoria previa</b>" in out
-    assert "Sin evaluaciones previas registradas." in out
-    assert "=> N/A" not in out
+    assert "<b>Vigilar</b>" in preview
+    for index in range(1, 4):
+        assert f"Vigilar {index}." in preview
+    assert "Vigilar 4." not in preview
 
-    assert "<b>Próximos puntos a vigilar</b>" in out
-    for index in range(1, 6):
-        assert f"Vigilar {index}." in out
-    assert "Vigilar 6." not in out
-
-    assert "<b>Alertas / faltantes</b>" in out
-    assert "Discrepancia &lt;EDGAR&gt; vs yfinance" in out
-    assert "short_term_investments ausente" in out
-    assert "<b>Campos faltantes</b>" in out
-    assert "<b>Deuda neta</b>: 150,00 M USD" in out
-    assert "<b>Caja neta</b>" not in out
-    assert "\n\n• <b>LLM</b>" not in out
-    assert "\n• <b>LLM</b>: llm_calls=5" in out
-    assert "llm_calls=5" in out
-    assert "proveedores=fake" in out
-    assert "modelos=fake-model" in out
+    assert "<b>Notas</b>" in preview
+    assert "Discrepancia vs yfinance." in preview
+    assert "<b>Alertas / faltantes</b>" not in preview
+    assert "<b>Campos faltantes</b>" not in preview
+    assert "short_term_investments" not in preview
+    assert "info_total_debt_vs_edgar_fy" not in preview
+    assert "risk_free_rate_currency_mismatch" not in preview
+    assert "EDGAR=" not in preview
+    assert "llm_calls" not in preview
+    assert "proveedores=" not in preview
+    assert "modelos=" not in preview
+    assert "<b>LLM</b>" not in preview
+    assert "\n\n•" not in preview.replace("\n\n• Precio", "")
 
 
-def test_dry_run_etf_preview_shows_ter_yield_and_na_dcf(
+def test_dry_run_etf_preview_shows_compact_lines_and_notes(
     tmp_path: Path,
     monkeypatch,
     capsys,
@@ -592,6 +650,7 @@ def test_dry_run_etf_preview_shows_ter_yield_and_na_dcf(
     )
     etf_bundle["ticker"] = "CSPX.L"
     etf_bundle["etf_metrics"]["aum"] = None
+    etf_bundle["etf_metrics"]["category"] = None
 
     monkeypatch.setattr(
         main_module,
@@ -626,20 +685,24 @@ def test_dry_run_etf_preview_shows_ter_yield_and_na_dcf(
         ]
     )
     out = capsys.readouterr().out
+    preview = _extract_preview(out)
     assert rc == 0
-    assert '{"accion"' not in out
-    assert "<b>Precio actual</b>: 620,50 USD" in out
-    assert "<b>DCF intrínseco</b>: N/A" in out
-    assert "<b>Upside DCF</b>: N/A" in out
-    assert "<b>TER</b>: 0,07%" in out
-    assert "<b>Yield</b>: 0,00%" in out
-    assert "Periodo financiero" not in out
-    assert "<b>Peso objetivo</b>: 25,0%" in out
-    assert "<b>Alertas / faltantes</b>" in out
-    assert "<b>Campos faltantes</b>: etf_metrics.aum" in out
+    assert '{"accion"' not in preview
+    assert "🟢 <b>CSPX.L · Vigilar</b>" in preview
+    assert "Semanal · Confianza media · Datos parciales" in preview
+    assert "• Precio: 620,50 USD | TER: 0,07 % | Peso: 25,0 %" in preview
+    assert "• Tipo: Acumulación | Retorno 1A: 16,2 % | Caída 52s: -3,0 %" in preview
+    assert "DCF" not in preview
+    assert "Periodo financiero" not in preview
+    assert "<b>Yield</b>" not in preview
+    assert "<b>Alertas / faltantes</b>" not in preview
+    assert "<b>Notas</b>" in preview
+    assert "Faltan patrimonio y categoría en la fuente." in preview
+    assert "etf_metrics.aum" not in preview
     # Un ETF nunca muestra etiqueta de caja/deuda neta societaria.
-    assert "<b>Caja neta</b>" not in out
-    assert "<b>Deuda neta</b>" not in out
+    assert "Caja neta" not in preview
+    assert "Deuda neta" not in preview
+    assert "llm_calls" not in preview
 
 
 def test_main_tolerates_stream_without_reconfigure_and_unicode_arrow(
@@ -767,15 +830,17 @@ def test_dry_run_preview_spanish_numbers_and_caja_neta_sign(
         ]
     )
     out = capsys.readouterr().out
+    preview = _extract_preview(out)
     assert rc == 0
-    assert "<b>Precio actual</b>: 460,21 USD" in out
-    assert re.search(r"<b>DCF intrínseco</b>: \d+,\d{2} USD", out)
-    assert re.search(r"<b>Upside DCF</b>: -?\d+,\d{2}%", out)
-    # net_debt_used negativo => caja neta positiva; nunca "caja neta negativa".
-    assert "<b>Caja neta</b>: 150,00 USD" in out
-    assert "<b>Deuda neta</b>" not in out
-    assert "Caja neta</b>: -" not in out
-    assert "\n\n• <b>LLM</b>" not in out
+    assert "🟢 <b>EXUS · Vigilar</b>" in preview
+    assert "• Precio: 460,21 USD | DCF: 199,23 USD (-56,7 %)" in preview
+    assert "• Caja neta: +150,00 USD | Peso: 100,0 %" in preview
+    assert "Deuda neta" not in preview
+    assert "Caja neta: -" not in preview
+    assert "<b>Precio actual</b>" not in preview
+    assert "<b>Upside DCF</b>" not in preview
+    assert "<b>Peso objetivo</b>" not in preview
+    assert "Caja neta</b>" not in preview
 
 
 def test_dry_run_preview_compact_caja_neta_in_mil_m(
@@ -816,10 +881,239 @@ def test_dry_run_preview_compact_caja_neta_in_mil_m(
         ]
     )
     out = capsys.readouterr().out
+    preview = _extract_preview(out)
     assert rc == 0
-    assert "<b>Caja neta</b>: 20,02 mil M USD" in out
-    assert "20.017.000.000" not in out
+    assert "• Caja neta: +20,02 mil M USD | Peso: 100,0 %" in preview
+    assert "20.017.000.000" not in preview
+    assert "Semanal · Confianza media\n" in preview
+    assert "Datos parciales" not in preview
+    assert "Calidad datos" not in preview
     assert main_module._format_compact_amount(4_865_000_000, "EUR") == "4,87 mil M EUR"
+
+
+def _report_for_snapshot(
+    snapshot: Any,
+    *,
+    action: str = "PROFUNDIZAR",
+    decision: ManagerDecision | None | object = ...,
+    error: str | None = None,
+) -> CommitteeReport:
+    if decision is ...:
+        decision_obj: ManagerDecision | None = ManagerDecision(
+            action=action,
+            confidence="media",
+            rationale="Lectura ejecutiva breve.",
+            memory_comparison="Sin evaluaciones previas registradas.",
+            next_watchpoints=["Vigilar margen."],
+            key_bull_points=["Fortaleza."],
+            key_bear_points=["Riesgo."],
+        )
+    else:
+        decision_obj = decision  # type: ignore[assignment]
+    return CommitteeReport(
+        ticker=snapshot.metadata.ticker,
+        asset_type=snapshot.metadata.asset_type,
+        cadence="weekly",
+        metadata=snapshot.metadata,
+        data_quality=snapshot.data_quality,
+        missing_fields=list(snapshot.missing_fields),
+        action=action,
+        manager_decision=decision_obj,
+        llm_calls=5,
+        providers_used=["fake"],
+        models_used=["fake-model"],
+        error=error,
+    )
+
+
+def test_telegram_semaforo_headers_and_complete_quality_omission() -> None:
+    snapshot = build_snapshot(_bundle_for("EXUS"))
+    assert snapshot.data_quality == "complete"
+    assert main_module._ACTION_PRESENTATION["MANTENER"] == ("🟢", "Mantener")
+    for action, expected in (
+        ("RUIDO", "⚪ <b>EXUS · Ruido</b>"),
+        ("VIGILAR", "🟢 <b>EXUS · Vigilar</b>"),
+        ("PROFUNDIZAR", "🟡 <b>EXUS · Profundizar</b>"),
+        ("REVISAR_TESIS", "🔴 <b>EXUS · Revisar tesis</b>"),
+    ):
+        report = _report_for_snapshot(snapshot, action=action)
+        chunks = main_module._format_telegram_report_messages(
+            report, snapshot, target_weight_pct=5.0
+        )
+        text = "\n".join(chunks)
+        assert expected in text
+        assert "Semanal · Confianza media" in text
+        assert "Datos parciales" not in text
+        assert "Calidad datos" not in text
+        assert "<b>Cifras Capa 0</b>" not in text
+        assert len(text) <= 4096
+        assert all(len(chunk) <= 4096 for chunk in chunks)
+        assert re.search(r"•[^\n]*\n\n•", text) is None
+
+
+def test_telegram_notes_translate_deterministic_warnings_and_strip_codes() -> None:
+    bundle = _bundle_for("EXUS")
+    bundle["currencies"] = {
+        "trading_currency": "EUR",
+        "reporting_currency": "EUR",
+        "fx_rate_used": None,
+        "fx_mismatch": False,
+    }
+    bundle["fundamentals"]["capex_ttm"] = 90_000_000.0
+    bundle["fundamentals"]["shares_diluted"] = None
+    bundle["reconciliation_warnings"] = [
+        "Discrepancia info_total_debt_vs_edgar_fy: EDGAR=120 vs yahoo=100 (20.0%)",
+        "Discrepancia info_total_cash_vs_edgar_fy: EDGAR=80 vs yahoo=100 (25.0%)",
+        "Aviso raro foo_bar_baz code=ABC123 987.65",
+    ]
+    snapshot = build_snapshot(bundle)
+    assert snapshot.dcf is not None
+    report = _report_for_snapshot(snapshot)
+    chunks = main_module._format_telegram_report_messages(
+        report, snapshot, target_weight_pct=5.0
+    )
+    text = "\n".join(chunks)
+    assert "<b>Notas</b>" in text
+    assert "• Deuda difiere entre SEC y Yahoo (20,0 %)." in text
+    assert "• Efectivo difiere entre SEC y Yahoo (25,0 %)." in text
+    assert "• DCF en EUR usa bono 10Y de EE. UU." in text
+    assert "• CapEx elevado (64,3 % del flujo operativo)." in text
+    assert "• Faltan acciones diluidas en la fuente." in text
+    assert "• Aviso raro foo bar baz." in text
+    for forbidden in (
+        "info_total_debt_vs_edgar_fy",
+        "info_total_cash_vs_edgar_fy",
+        "risk_free_rate_currency_mismatch",
+        "reporting_currency",
+        "capex atípico",
+        "foo_bar_baz",
+        "code=",
+        "987.65",
+        "EDGAR=",
+    ):
+        assert forbidden not in text
+    etf_bundle = _bundle_for("EXUS", asset_type="etf")
+    etf_bundle["etf_metrics"] = {
+        "expense_ratio_pct": 0.07,
+        "aum": None,
+        "category": None,
+        "fund_family": "Example",
+        "yield_pct": 0.0,
+        "top_holdings": [],
+    }
+    etf_bundle["fundamentals"] = None
+    etf_snapshot = build_snapshot(etf_bundle)
+    etf_report = _report_for_snapshot(etf_snapshot, action="VIGILAR")
+    etf_text = "\n".join(
+        main_module._format_telegram_report_messages(
+            etf_report, etf_snapshot, target_weight_pct=5.0
+        )
+    )
+    assert etf_text.count("Faltan patrimonio y categoría en la fuente.") == 1
+    assert "etf_metrics.aum" not in etf_text
+    assert "etf_metrics.category" not in etf_text
+
+
+def test_telegram_committee_error_shows_single_discreet_note() -> None:
+    snapshot = build_snapshot(_bundle_for("EXUS"))
+    report = _report_for_snapshot(
+        snapshot,
+        action="VIGILAR",
+        decision=None,
+        error="detalle interno fallo masivo",
+    )
+    text = "\n".join(
+        main_module._format_telegram_report_messages(
+            report, snapshot, target_weight_pct=5.0
+        )
+    )
+    assert text.count("No se pudo completar el comité; revisa los registros.") == 1
+    assert "A favor" not in text
+    assert "En contra" not in text
+    assert "<b>Vigilar</b>" not in text
+    assert "Ninguno" not in text
+    assert "detalle interno" not in text
+    assert "llm_calls" not in text
+    assert "proveedores=" not in text
+    assert "modelos=" not in text
+
+
+def test_main_applies_risk_free_rate_by_currency_from_models_yaml(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    config_path = _write_config(
+        tmp_path, [_position("EXUS", asset_type="equity_intl")]
+    )
+    bundle = _bundle_for("EXUS", asset_type="equity_intl")
+    bundle["currencies"] = {
+        "trading_currency": "EUR",
+        "reporting_currency": "EUR",
+        "fx_rate_used": None,
+        "fx_mismatch": False,
+    }
+    monkeypatch.setattr(
+        main_module, "load_settings", lambda: Settings.from_env(env={})
+    )
+    monkeypatch.setattr(
+        main_module,
+        "fetch_ticker_bundle",
+        lambda ticker, asset_type, **kwargs: copy.deepcopy(bundle),
+    )
+    models_path = _write_models_yaml(tmp_path, risk_free_map={})
+    base_args = [
+        "--config",
+        str(config_path),
+        "--models-config",
+        str(models_path),
+        "--cadence",
+        "weekly",
+        "--tickers",
+        "EXUS",
+        "--skip-llm",
+        "--memory-dir",
+        str(tmp_path / "memory"),
+        "--cache-dir",
+        str(tmp_path / "cache"),
+    ]
+    rc_default = main_module.main(base_args)
+    out_default = capsys.readouterr().out
+    snap_default = build_snapshot(copy.deepcopy(bundle))
+    assert rc_default == 0
+    assert snap_default.dcf is not None
+    assert snap_default.dcf.assumptions.risk_free_rate == 4.0
+    assert any(
+        "risk_free_rate_currency_mismatch" in warning
+        for warning in snap_default.dcf.warnings
+    )
+    assert "risk_free_rate_currency_mismatch" not in out_default
+    assert f"{snap_default.dcf.intrinsic_value_per_share:.2f}" in out_default
+    assert not main_module._load_risk_free_rate_map(
+        SimpleNamespace(models_config=models_path)
+    )
+
+    _write_models_yaml(tmp_path, risk_free_map={"EUR": 2.5})
+    rc_override = main_module.main(base_args)
+    out_override = capsys.readouterr().out
+    snap_override = build_snapshot(
+        copy.deepcopy(bundle), risk_free_rate_by_currency={"EUR": 2.5}
+    )
+    assert rc_override == 0
+    assert snap_override.dcf is not None
+    assert snap_override.dcf.assumptions.risk_free_rate == 2.5
+    assert not any(
+        "risk_free_rate_currency_mismatch" in warning
+        for warning in snap_override.dcf.warnings
+    )
+    assert "risk_free_rate_currency_mismatch" not in out_override
+    expected_override = f"{snap_override.dcf.intrinsic_value_per_share:.2f}"
+    expected_default = f"{snap_default.dcf.intrinsic_value_per_share:.2f}"
+    assert expected_override != expected_default
+    assert expected_override in out_override
+    assert main_module._load_risk_free_rate_map(
+        SimpleNamespace(models_config=models_path)
+    ) == {"EUR": 2.5}
 
 
 def test_main_uses_models_yaml_router_when_config_exists(

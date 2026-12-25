@@ -23,7 +23,7 @@ REGLAS OBLIGATORIAS ANTI-ALUCINACIÓN (Capa 0):
 6. El campo target_weight_pct es el peso objetivo personal del inversor en su propia cartera: NO es participación institucional, NI consenso de mercado, NI riesgo de ventas masivas de fondos. PROHIBIDO interpretar target_weight_pct como posicionamiento institucional.
 7. Unidades en español: PROHIBIDO usar "MM" para miles de millones (billions). Usa siempre "mil M" o "B" (ej.: 331839000000 = 331,84 mil M USD, nunca 331.839 MM USD). Mantén siempre el orden de magnitud exacto del JSON.
 8. Memoria: si no hay evaluaciones previas registradas, escribe literalmente "Sin evaluaciones previas registradas." sin añadir "=> N/A" ni sufijos inventados.
-9. Concisión para móvil: máximo 5 bullets en key_bull_points y key_bear_points, máximo 4 en next_watchpoints; frases directas.
+9. Concisión para móvil: máximo 3 puntos cortos en key_bull_points, máximo 3 en key_bear_points y máximo 3 en next_watchpoints; frases directas, sin repetir ideas ni obviedades.
 10. Signo de caja/deuda neta: usa la línea derivada de Capa 0 sobre dcf.assumptions.net_debt_used. Si el signo es "caja_neta_positiva" (net_debt_used < 0), la empresa tiene MÁS efectivo que deuda (NO escribir 'caja neta negativa') y el monto positivo es abs(net_debt_used). Si el signo es "deuda_neta_positiva" (net_debt_used > 0), la empresa tiene más deuda que efectivo. PROHIBIDO invertir el signo.
 11. No asumas que debt_used equivale a lease_liabilities: PROHIBIDO etiquetar debt_used como "lease liabilities" o "arrendamientos" salvo que el JSON lo indique explícitamente.
 12. upside_pct y margin_of_safety_pct son métricas distintas (potencial respecto al precio actual frente a margen de seguridad sobre el valor intrínseco): PROHIBIDO mezclarlas o intercambiar el porcentaje.
@@ -142,14 +142,19 @@ inventados.
 Acciones permitidas: "RUIDO", "VIGILAR", "PROFUNDIZAR", "REVISAR_TESIS".
 Confianza permitida: "baja", "media", "alta".
 
+Reglas específicas del Gestor:
+- "rationale" es la lectura ejecutiva: 2–3 frases directas, claras y sin rodeos.
+- "key_bull_points", "key_bear_points" y "next_watchpoints": máximo 3 puntos cortos cada uno; no repitas ideas ni incluyas obviedades.
+- Si capex_to_ocf >= 50 % (o el snapshot marca CapEx elevado/atípico), antes de recomendar "REVISAR_TESIS" debes contrastar explícitamente el DCF con PER forward, EV/EBITDA, FCF yield y márgenes; no bases "REVISAR_TESIS" solo en el DCF.
+
 Devuelve un JSON con exactamente estas claves:
 - "action": una de las acciones permitidas.
 - "confidence": una de las confianzas permitidas.
-- "rationale": justificación final basada solo en evidencia del contexto.
+- "rationale": justificación final basada solo en evidencia del contexto (2–3 frases directas).
 - "memory_comparison": comparación explícita con el historial de MemoryStore.
-- "next_watchpoints": lista de siguientes verificaciones concretas.
-- "key_bull_points": lista resumida de puntos alcistas clave.
-- "key_bear_points": lista resumida de puntos bajistas clave.
+- "next_watchpoints": lista de hasta 3 siguientes verificaciones concretas.
+- "key_bull_points": lista de hasta 3 puntos alcistas clave.
+- "key_bear_points": lista de hasta 3 puntos bajistas clave.
 """
 )
 
@@ -283,6 +288,40 @@ def is_accumulating_etf(context: Mapping[str, Any]) -> bool:
     return _has_zero_yield(serialized) and "ucits" in text
 
 
+def derive_capex_to_ocf(snapshot: Any) -> float | None:
+    """Calcula CapEx/OCF (%) en Python para el guardrail del Gestor."""
+
+    data = _serialize(snapshot)
+    fundamentals = _mapping_get(data, "fundamentals")
+    metadata = _mapping_get(data, "metadata")
+    basis = _mapping_get(metadata, "financials_basis")
+
+    def _pick(ttm_key: str, fy_key: str) -> Any:
+        ttm_val = _mapping_get(fundamentals, ttm_key)
+        fy_val = _mapping_get(fundamentals, fy_key)
+        if basis == "fy":
+            return fy_val if fy_val is not None else ttm_val
+        return ttm_val if ttm_val is not None else fy_val
+
+    ocf = _pick("operating_cash_flow_ttm", "operating_cash_flow_fy_latest")
+    capex = _pick("capex_ttm", "capex_fy_latest")
+    if (
+        ocf is None
+        or capex is None
+        or isinstance(ocf, bool)
+        or isinstance(capex, bool)
+    ):
+        return None
+    try:
+        ocf_num = float(ocf)
+        capex_num = float(capex)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(ocf_num) or not math.isfinite(capex_num) or ocf_num <= 0:
+        return None
+    return round(abs(capex_num) / ocf_num * 100.0, 2)
+
+
 def build_base_context(
     *,
     ticker: str,
@@ -301,6 +340,9 @@ def build_base_context(
     net_debt_line = derive_net_debt_line(snapshot)
     if net_debt_line is not None:
         context["deuda_neta_derivada"] = net_debt_line
+    capex_to_ocf = derive_capex_to_ocf(snapshot)
+    if capex_to_ocf is not None:
+        context["capex_to_ocf"] = capex_to_ocf
     return context
 
 
@@ -412,6 +454,7 @@ __all__ = [
     "build_fundamental_user_prompt",
     "build_manager_user_prompt",
     "build_news_triage_user_prompt",
+    "derive_capex_to_ocf",
     "derive_net_debt_line",
     "fundamental_system_prompt",
     "is_accumulating_etf",

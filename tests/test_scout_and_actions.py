@@ -19,7 +19,7 @@ from src.agents.schemas import (
     ManagerDecision,
     NewsTriageOutput,
 )
-from src.config import Settings, WatchlistConfig, load_watchlist_config
+from src.config import Settings, WatchlistConfig, WatchlistItem, load_watchlist_config
 from src.memory.store import MemoryStore
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -167,6 +167,111 @@ def test_watchlist_yaml_loads_nine_candidates_without_weights() -> None:
         assert item.thesis_notes.strip()
         assert "\n" not in item.thesis_notes
         assert "target_weight_pct" not in item.model_dump()
+        assert item.active is False
+
+
+def test_watchlist_active_defaults_true_and_scout_filters_inactive_items(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    assert WatchlistItem(ticker="ADSK", asset_type="equity_us").active is True
+    path = tmp_path / "watchlist.filter.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "watchlist": [
+                    {
+                        "ticker": "ADSK",
+                        "asset_type": "equity_us",
+                        "thesis_notes": "Inactiva.",
+                        "active": False,
+                    },
+                    {
+                        "ticker": "VRT",
+                        "asset_type": "equity_us",
+                        "thesis_notes": "Activa.",
+                        "active": True,
+                    },
+                ]
+            },
+            sort_keys=False,
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+    fetched: list[str] = []
+
+    def fake_fetch(ticker: str, asset_type: str, **kwargs: Any) -> dict[str, Any]:
+        fetched.append(ticker)
+        return _equity_bundle(ticker)
+
+    monkeypatch.setattr(
+        main_module, "load_settings", lambda: Settings.from_env(env={})
+    )
+    monkeypatch.setattr(main_module, "fetch_ticker_bundle", fake_fetch)
+    memory_dir = tmp_path / "memory-filter"
+    rc = main_module.main(
+        [
+            "--mode",
+            "scout",
+            "--watchlist",
+            str(path),
+            "--skip-llm",
+            "--memory-dir",
+            str(memory_dir),
+            "--cache-dir",
+            str(tmp_path / "cache"),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert fetched == ["VRT"]
+    assert "VRT" in captured.out
+    assert "ADSK" not in captured.out
+    assert not memory_dir.exists()
+
+
+def test_real_watchlist_disables_scout_with_no_side_effects(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    monkeypatch.setattr(
+        main_module, "load_settings", lambda: Settings.from_env(env={})
+    )
+
+    def fail(*args: Any, **kwargs: Any):
+        raise AssertionError("Scout desactivado no debe instanciar LLM, Telegram ni red")
+
+    monkeypatch.setattr(main_module, "fetch_ticker_bundle", fail)
+    monkeypatch.setattr(main_module, "LLMClient", fail)
+    monkeypatch.setattr(main_module, "LLMRouter", fail)
+    monkeypatch.setattr(main_module, "TelegramClient", fail)
+    memory_dir = tmp_path / "memory-scout-disabled"
+    cache_dir = tmp_path / "cache-scout-disabled"
+    rc = main_module.main(
+        [
+            "--mode",
+            "scout",
+            "--watchlist",
+            str(WATCHLIST_PATH),
+            "--dry-run",
+            "--single-model",
+            "--memory-dir",
+            str(memory_dir),
+            "--cache-dir",
+            str(cache_dir),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert "Scout desactivado: no hay candidatas activas en la watchlist." in captured.out
+    assert "ADSK" not in captured.out
+    assert "[DRY-RUN]" not in captured.out
+    assert captured.err == ""
+    assert not memory_dir.exists()
+    assert not cache_dir.exists()
 
 
 def test_daily_omits_etf_without_include_etfs_and_processes_with_flag(
@@ -395,7 +500,9 @@ def test_scout_with_signal_runs_weekly_committee_labels_scout_and_saves_memory(
     assert rc == 0
     assert "ADSK: accion=VIGILAR" in out
     assert "[DRY-RUN] Vista previa Telegram SCOUT ADSK" in out
-    assert "<b>Comité SCOUT ADSK — weekly</b>" in out
+    preview = out.split("[DRY-RUN] Vista previa Telegram SCOUT ADSK", 1)[1]
+    assert "🟢 <b>SCOUT ADSK · Vigilar</b>" in preview
+    assert "Semanal · Confianza media" in preview
     assert "DESCARTADA_FILTRO" not in out
     assert len(fake_llm.calls) == 5
     assert fake_llm.closed is True
@@ -443,6 +550,11 @@ def test_research_workflow_yaml_is_valid_and_contains_required_contracts() -> No
     assert "OPENROUTER_MODEL" not in text
 
     steps = {step.get("name"): step for step in job["steps"]}
+    resolve_step = steps["Resolve run options"]
+    resolve_run = resolve_step["run"]
+    assert 'MODE="weekly"' in resolve_run
+    assert 'MODE="weekly_and_scout"' not in resolve_run
+    assert "desactivado" in resolve_run.lower()
     run_step = steps["Run research pipeline"]
     assert set(run_step["env"]) == {
         "GEMINI_API_KEY",
@@ -452,10 +564,20 @@ def test_research_workflow_yaml_is_valid_and_contains_required_contracts() -> No
         "TELEGRAM_BOT_TOKEN",
         "TELEGRAM_CHAT_ID",
     }
+    assert "run_portfolio weekly" in run_step["run"]
+    assert "run_scout" in run_step["run"]  # invocación manual sigue disponible
     cleanup = steps["Remove local portfolio config"]
     assert cleanup["if"] == "always()"
     assert "rm -f config/portfolio.local.yaml" in cleanup["run"]
     memory_commit = steps["Commit memory changes"]
-    assert "git add -- memory" in memory_commit["run"]
-    assert "git diff --cached --quiet ||" in memory_commit["run"]
-    assert "[skip ci]" in memory_commit["run"]
+    assert memory_commit["if"] == "steps.options.outputs.dry_run == 'false'"
+    memory_run = memory_commit["run"]
+    assert "git config user.name" in memory_run
+    assert "git config user.email" in memory_run
+    assert "git add -- memory/" in memory_run
+    assert "git diff --cached --quiet" in memory_run
+    assert memory_run.index("git pull --rebase origin main") < memory_run.index(
+        "git push"
+    )
+    assert "[skip ci]" in memory_run
+    assert "git add ." not in memory_run and "git add -A" not in memory_run

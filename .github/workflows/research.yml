@@ -5,6 +5,7 @@ name: Research Pipeline
     # L-V 21:30 UTC = 22:30 CET en invierno; en verano (CEST) se ejecuta a las 23:30 (desfase de 1h asumido).
     - cron: "30 21 * * 1-5"
     # Domingo 18:00 UTC = 19:00 CET en invierno; en verano (CEST) se ejecuta a las 20:00 (desfase de 1h asumido).
+    # Scout automático desactivado temporalmente por cuota: solo ejecuta cartera weekly.
     - cron: "0 18 * * 0"
   workflow_dispatch:
     inputs:
@@ -75,7 +76,8 @@ jobs:
         run: |
           if [ "$EVENT_NAME" = "schedule" ]; then
             if [ "$SCHEDULE" = "0 18 * * 0" ]; then
-              MODE="weekly_and_scout"
+              # Scout automático desactivado temporalmente por cuota (ver config/watchlist.yaml).
+              MODE="weekly"
             else
               MODE="daily"
             fi
@@ -149,8 +151,9 @@ jobs:
             echo "No memory directory; nothing to commit."
             exit 0
           fi
-          git add -- memory
-          git diff --cached --quiet || {
+          git add -- memory/
+          if ! git diff --cached --quiet; then
             git commit -m "chore(memory): update research memory [skip ci]"
+            git pull --rebase origin main
             git push
-          }
+          fi

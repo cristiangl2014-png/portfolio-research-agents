@@ -76,6 +76,48 @@ def format_spanish_decimal(value: Any, decimals: int = 2) -> str:
     return raw.replace(",", "\x00").replace(".", ",").replace("\x00", ".")
 
 
+def format_spanish_pct(
+    value: Any,
+    decimals: int = 1,
+    *,
+    space: bool = True,
+) -> str:
+    """Formatea un porcentaje español (coma decimal y espacio antes de ``%``)."""
+
+    text = format_spanish_decimal(value, decimals)
+    if text == NA_VALUE:
+        return NA_VALUE
+    return f"{text} %" if space else f"{text}%"
+
+
+def format_bullet_lines(
+    items: Any,
+    *,
+    limit: int = 3,
+    empty_text: str = "Ninguno",
+) -> list[str]:
+    """Devuelve bullets ``•`` escapados sin líneas en blanco intermedias."""
+
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+        raise ValueError("limit debe ser un entero >= 0")
+    if items is None:
+        raw_items: list[Any] = []
+    elif isinstance(items, str):
+        raw_items = [items]
+    elif isinstance(items, (list, tuple, set)):
+        raw_items = list(items)
+    else:
+        raw_items = [items]
+    rendered: list[str] = []
+    for item in raw_items[:limit]:
+        if item is None:
+            continue
+        text = str(item).strip()
+        if text:
+            rendered.append(f"• {escape_html(text)}")
+    return rendered or [f"• {escape_html(empty_text)}"]
+
+
 def format_value(value: Any) -> str:
     """Renderiza un valor para Telegram HTML.
 
@@ -448,9 +490,11 @@ __all__ = [
     "NA_VALUE",
     "TELEGRAM_MAX_MESSAGE_LENGTH",
     "escape_html",
+    "format_bullet_lines",
     "format_payload",
-    "format_telegram_messages",
     "format_spanish_decimal",
+    "format_spanish_pct",
+    "format_telegram_messages",
     "format_value",
     "split_html_message",
     "split_message",

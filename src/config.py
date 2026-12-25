@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 from collections.abc import Mapping
 from pathlib import Path
@@ -92,6 +93,40 @@ class ModelsConfig(BaseModel):
 
     roles: dict[str, list[ModelRoute]]
     node_roles: dict[str, str] = Field(default_factory=dict)
+    risk_free_rate_by_currency: dict[str, float] = Field(default_factory=dict)
+
+    @field_validator("risk_free_rate_by_currency", mode="before")
+    @classmethod
+    def _normalize_risk_free_rate_by_currency(
+        cls, value: Any
+    ) -> dict[str, float]:
+        if value is None:
+            return {}
+        if not isinstance(value, Mapping):
+            raise ValueError(
+                "risk_free_rate_by_currency debe ser un mapeo divisa -> tasa %"
+            )
+        normalized: dict[str, float] = {}
+        for raw_currency, raw_rate in value.items():
+            currency = str(raw_currency).strip().upper()
+            if not currency:
+                raise ValueError("risk_free_rate_by_currency contiene divisa vacía")
+            if isinstance(raw_rate, bool):
+                raise ValueError(
+                    f"risk_free_rate_by_currency[{currency}] debe ser numérico"
+                )
+            try:
+                rate = float(raw_rate)
+            except (TypeError, ValueError):
+                raise ValueError(
+                    f"risk_free_rate_by_currency[{currency}] debe ser numérico"
+                ) from None
+            if not math.isfinite(rate) or rate < 0:
+                raise ValueError(
+                    f"risk_free_rate_by_currency[{currency}] debe ser finito >= 0"
+                )
+            normalized[currency] = rate
+        return normalized
 
     @field_validator("roles")
     @classmethod
@@ -528,6 +563,7 @@ class WatchlistItem(BaseModel):
     exchange: str | None = None
     thesis_notes: str = ""
     invalidation_criteria: list[str] = Field(default_factory=list)
+    active: bool = True
 
     @field_validator("ticker", mode="before")
     @classmethod
