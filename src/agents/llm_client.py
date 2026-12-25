@@ -71,11 +71,13 @@ class LLMProviderError(LLMError):
         provider: str | None = None,
         status_code: int | None = None,
         retry_after: float | None = None,
+        daily_quota: bool = False,
     ) -> None:
         super().__init__(message)
         self.provider = provider
         self.status_code = status_code
         self.retry_after = retry_after
+        self.daily_quota = daily_quota
 
 
 class LLMAllProvidersError(LLMError):
@@ -217,6 +219,7 @@ class LLMClient:
         sleeper: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
         rate_limiter: _RateLimiter | None = None,
+        daily_quota_blocked: set[tuple[str, str]] | None = None,
     ) -> None:
         if isinstance(timeout, (int, float)) and not isinstance(timeout, bool):
             if not math.isfinite(float(timeout)) or float(timeout) <= 0:
@@ -280,6 +283,9 @@ class LLMClient:
                 sleeper=sleeper,
                 clock=clock,
             )
+        )
+        self._daily_quota_blocked: set[tuple[str, str]] = (
+            daily_quota_blocked if daily_quota_blocked is not None else set()
         )
         self._logger = get_logger(__name__, secrets=self._secrets)
 
@@ -669,14 +675,20 @@ class LLMClient:
                 provider=provider.name,
                 status_code=status,
                 retry_after=retry_after,
+                daily_quota=daily_quota_exhausted,
             )
             if daily_quota_exhausted:
-                self._logger.warning(
-                    "Proveedor LLM '%s' respondió HTTP 429 con cuota diaria "
-                    "agotada; se omite el reintento y se pasa al siguiente "
-                    "proveedor de la cadena.",
-                    provider.name,
-                )
+                pair = (provider.name, provider.model)
+                already_marked = pair in self._daily_quota_blocked
+                self._daily_quota_blocked.add(pair)
+                if not already_marked:
+                    self._logger.warning(
+                        "Proveedor LLM '%s' (%s) respondió HTTP 429 con cuota "
+                        "diaria agotada; se omite en esta sesión y se pasa al "
+                        "siguiente proveedor de la cadena.",
+                        provider.name,
+                        provider.model,
+                    )
                 raise last_error from None
             retryable = status == 429 or 500 <= status < 600
             if retryable and attempt < self._max_retries:
@@ -751,6 +763,19 @@ class LLMClient:
         self._ensure_providers()
         errors: list[LLMProviderError] = []
         for provider in self._providers:
+            if (provider.name, provider.model) in self._daily_quota_blocked:
+                errors.append(
+                    LLMProviderError(
+                        self._redact(
+                            f"Proveedor LLM '{provider.name}' ({provider.model}) "
+                            "omitido: cuota diaria agotada en esta sesión."
+                        ),
+                        provider=provider.name,
+                        status_code=429,
+                        daily_quota=True,
+                    )
+                )
+                continue
             try:
                 return self._complete_text(
                     provider,
@@ -761,12 +786,13 @@ class LLMClient:
                 )
             except LLMProviderError as exc:
                 errors.append(exc)
-                self._logger.warning(
-                    "Proveedor LLM '%s' agotado; se continúa con el siguiente "
-                    "proveedor de la cadena. Detalle: %s",
-                    provider.name,
-                    exc,
-                )
+                if not exc.daily_quota:
+                    self._logger.warning(
+                        "Proveedor LLM '%s' agotado; se continúa con el siguiente "
+                        "proveedor de la cadena. Detalle: %s",
+                        provider.name,
+                        exc,
+                    )
         raise LLMAllProvidersError(self._format_all_failed(errors), errors=errors)
 
     def generate_json(
@@ -791,6 +817,19 @@ class LLMClient:
         self._ensure_providers()
         errors: list[LLMProviderError] = []
         for provider in self._providers:
+            if (provider.name, provider.model) in self._daily_quota_blocked:
+                errors.append(
+                    LLMProviderError(
+                        self._redact(
+                            f"Proveedor LLM '{provider.name}' ({provider.model}) "
+                            "omitido: cuota diaria agotada en esta sesión."
+                        ),
+                        provider=provider.name,
+                        status_code=429,
+                        daily_quota=True,
+                    )
+                )
+                continue
             try:
                 return self._generate_json_with_provider(
                     provider,
@@ -802,12 +841,13 @@ class LLMClient:
                 )
             except LLMProviderError as exc:
                 errors.append(exc)
-                self._logger.warning(
-                    "Proveedor LLM '%s' agotado; se continúa con el siguiente "
-                    "proveedor de la cadena. Detalle: %s",
-                    provider.name,
-                    exc,
-                )
+                if not exc.daily_quota:
+                    self._logger.warning(
+                        "Proveedor LLM '%s' agotado; se continúa con el siguiente "
+                        "proveedor de la cadena. Detalle: %s",
+                        provider.name,
+                        exc,
+                    )
         raise LLMAllProvidersError(self._format_all_failed(errors), errors=errors)
 
     def _generate_json_with_provider(
@@ -926,6 +966,7 @@ class LLMRouter:
             if client is not None
             else httpx.Client(timeout=timeout, transport=transport)
         )
+        daily_quota_blocked: set[tuple[str, str]] = set()
         clients: dict[str, LLMClient] = {}
         try:
             for role, providers in role_providers.items():
@@ -950,6 +991,7 @@ class LLMRouter:
                     sleeper=sleeper,
                     clock=clock,
                     rate_limiter=limiter,
+                    daily_quota_blocked=daily_quota_blocked,
                 )
         except BaseException:
             if self._owns_client:
@@ -959,6 +1001,7 @@ class LLMRouter:
         self._roles: dict[str, LLMClient] = clients
         self._shared_client = shared_client
         self._limiter = limiter
+        self._daily_quota_blocked = daily_quota_blocked
         self._closed = False
 
     @classmethod

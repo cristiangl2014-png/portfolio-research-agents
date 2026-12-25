@@ -1,5 +1,8 @@
 # Enrutamiento de modelos LLM por rol (sin secretos ni API keys).
 # Los proveedores sin API key configurada se omiten con warning limpio.
+# Tasa libre de riesgo por divisa de reporte (%) para corregir el DCF fuera de USD.
+# Ejemplo de override: EUR: <tipo_bono_10y>
+risk_free_rate_by_currency: {}
 roles:
   bulk:
     - provider: gemini

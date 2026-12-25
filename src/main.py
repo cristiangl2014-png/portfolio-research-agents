@@ -18,6 +18,7 @@ import logging
 import math
 import re
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -46,7 +47,9 @@ from src.notify.formatter import (
     NA_VALUE,
     TELEGRAM_MAX_MESSAGE_LENGTH,
     escape_html,
+    format_bullet_lines,
     format_spanish_decimal,
+    format_spanish_pct,
     split_html_message,
 )
 from src.notify.telegram import TelegramClient, TelegramError
@@ -264,6 +267,8 @@ def _load_snapshot(
     position: PositionConfig | WatchlistItem,
     settings: Settings,
     cache_dir: Path,
+    *,
+    risk_free_rate_by_currency: Mapping[str, float] | None = None,
 ) -> TickerSnapshot:
     bundle = fetch_ticker_bundle(
         position.ticker,
@@ -272,7 +277,29 @@ def _load_snapshot(
         api_keys=_api_keys_from_settings(settings),
         cache_dir=Path(cache_dir),
     )
-    return build_snapshot(bundle)
+    return build_snapshot(
+        bundle,
+        risk_free_rate_by_currency=(
+            dict(risk_free_rate_by_currency) if risk_free_rate_by_currency else None
+        ),
+    )
+
+
+def _load_risk_free_rate_map(args: argparse.Namespace) -> dict[str, float]:
+    """Lee ``risk_free_rate_by_currency`` de ``config/models.yaml`` si existe."""
+
+    models_path = (
+        Path(args.models_config)
+        if getattr(args, "models_config", None) is not None
+        else DEFAULT_MODELS_CONFIG_PATH
+    )
+    if not models_path.is_file():
+        return {}
+    try:
+        models_config = load_models_config(models_path)
+    except Exception:
+        return {}
+    return dict(models_config.risk_free_rate_by_currency)
 
 
 def _resolve_debate_rounds(args: argparse.Namespace, config: PortfolioConfig) -> int:
@@ -363,6 +390,259 @@ def _format_pct(value: Any, decimals: int = 2) -> str:
     return NA_VALUE if text == NA_VALUE else f"{text}%"
 
 
+def _format_multiple(value: Any, decimals: int = 1) -> str:
+    text = _format_decimal(value, decimals)
+    return NA_VALUE if text == NA_VALUE else f"{text}x"
+
+
+_ACTION_PRESENTATION: dict[str, tuple[str, str]] = {
+    "MANTENER": ("🟢", "Mantener"),
+    "VIGILAR": ("🟢", "Vigilar"),
+    "RUIDO": ("⚪", "Ruido"),
+    "PROFUNDIZAR": ("🟡", "Profundizar"),
+    "REVISAR_TESIS": ("🔴", "Revisar tesis"),
+}
+_CADENCE_LABELS = {
+    "daily": "Diario",
+    "weekly": "Semanal",
+    "quarterly": "Trimestral",
+}
+_FIELD_NOTE_LABELS = {
+    "short_term_investments": "inversiones a corto plazo",
+    "cash_and_equivalents": "efectivo y equivalentes",
+    "cash_and_st_investments": "efectivo e inversiones",
+    "total_debt": "deuda total",
+    "net_debt": "deuda neta",
+    "total_equity": "patrimonio neto",
+    "shares_diluted": "acciones diluidas",
+    "revenue_ttm": "ingresos TTM",
+    "revenue_fy_latest": "ingresos del último ejercicio",
+    "operating_income_ttm": "beneficio operativo TTM",
+    "operating_income_fy_latest": "beneficio operativo del último ejercicio",
+    "net_income_ttm": "beneficio neto TTM",
+    "net_income_fy_latest": "beneficio neto del último ejercicio",
+    "free_cash_flow_ttm": "flujo de caja libre TTM",
+    "free_cash_flow_fy_latest": "flujo de caja libre del último ejercicio",
+    "eps_ttm": "beneficio por acción TTM",
+    "eps_fy_latest": "beneficio por acción del último ejercicio",
+    "current_price": "precio actual",
+    "market_cap": "capitalización",
+    "shares_outstanding": "acciones en circulación",
+    "drawdown_52w_pct": "caída 52 semanas",
+    "volatility_1y_pct": "volatilidad 1 año",
+    "beta": "beta",
+    "return_1y_pct": "retorno 1 año",
+    "pe_forward": "PER forward",
+    "ev_to_ebitda": "EV/EBITDA",
+    "fcf_yield_pct": "FCF yield",
+    "operating_margin_pct": "margen operativo",
+    "net_margin_pct": "margen neto",
+    "fcf_margin_pct": "margen de flujo de caja libre",
+    "expense_ratio_pct": "TER",
+    "aum": "patrimonio",
+    "category": "categoría",
+    "fund_family": "gestora",
+    "yield_pct": "rendimiento",
+    "top_holdings": "principales posiciones",
+}
+_EDGAR_PCT_RE = re.compile(r"\((\d+(?:[.,]\d+)?)\s*%\)")
+_ANY_PCT_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*%")
+_CURRENCY_FIELD_RE = re.compile(r"reporting_currency\s*=\s*([A-Za-z]{2,5})")
+_DATE_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
+_FIELD_PATH_RE = re.compile(
+    r"\b(?:fundamentals|market|ratios|etf_metrics|metadata|dcf|macro)\.[A-Za-z0-9_]+\b"
+)
+_KEY_VALUE_RE = re.compile(r"\b[A-Za-z0-9_.]+=(?:[^\s,;)]+)")
+_TAG_RE = re.compile(r"<[^>]+>")
+_PAREN_RE = re.compile(r"\([^)]*\)")
+_SNAKE_TOKEN_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+\b")
+_NUMBER_RE = re.compile(r"\d+(?:[.,]\d+)?\s*%?")
+
+
+def _extract_pct_text(text: str, *, decimals: int = 1) -> str | None:
+    match = _EDGAR_PCT_RE.search(text) or _ANY_PCT_RE.search(text)
+    if match is None:
+        return None
+    raw = match.group(1).replace(",", ".")
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    formatted = format_spanish_pct(value, decimals)
+    return None if formatted == NA_VALUE else formatted
+
+
+def _sanitize_generic_note(text: str) -> str | None:
+    cleaned = str(text).strip()
+    if not cleaned:
+        return None
+    cleaned = _KEY_VALUE_RE.sub(" ", cleaned)
+    cleaned = _TAG_RE.sub(" ", cleaned)
+    cleaned = _DATE_RE.sub(" ", cleaned)
+    cleaned = _PAREN_RE.sub(" ", cleaned)
+    cleaned = _FIELD_PATH_RE.sub(
+        lambda match: match.group(0).rsplit(".", 1)[-1].replace("_", " "),
+        cleaned,
+    )
+    cleaned = _SNAKE_TOKEN_RE.sub(
+        lambda match: match.group(0).replace("_", " "),
+        cleaned,
+    )
+    cleaned = _NUMBER_RE.sub(" ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" :;,.-")
+    if not cleaned:
+        return None
+    cleaned = cleaned[0].upper() + cleaned[1:]
+    if not cleaned.endswith("."):
+        cleaned += "."
+    return cleaned
+
+
+def _translate_warning_note(warning: Any, *, fallback_currency: str | None) -> str | None:
+    text = str(warning).strip() if warning is not None else ""
+    if not text:
+        return None
+    lower = text.lower()
+    if "info_total_debt_vs_edgar_fy" in lower:
+        pct = _extract_pct_text(text)
+        return (
+            f"Deuda difiere entre SEC y Yahoo ({pct})."
+            if pct
+            else "Deuda difiere entre SEC y Yahoo."
+        )
+    if "info_total_cash_vs_edgar_fy" in lower:
+        pct = _extract_pct_text(text)
+        return (
+            f"Efectivo difiere entre SEC y Yahoo ({pct})."
+            if pct
+            else "Efectivo difiere entre SEC y Yahoo."
+        )
+    if "risk_free_rate_currency_mismatch" in lower:
+        match = _CURRENCY_FIELD_RE.search(text)
+        currency = (
+            match.group(1).upper()
+            if match is not None
+            else (fallback_currency or "la divisa de reporte")
+        )
+        return f"DCF en {currency} usa bono 10Y de EE. UU."
+    if "capex atípico" in lower or "capex atipico" in lower:
+        pct = _extract_pct_text(text)
+        return (
+            f"CapEx elevado ({pct} del flujo operativo)."
+            if pct
+            else "CapEx elevado frente al flujo operativo."
+        )
+    if "short_term_investments" in lower and "ausente" in lower:
+        return "Faltan inversiones a corto plazo; la deuda neta usa solo efectivo."
+    return _sanitize_generic_note(text)
+
+
+def _translate_missing_field_note(field: Any) -> str | None:
+    text = str(field).strip() if field is not None else ""
+    if not text:
+        return None
+    if text in ("etf_metrics.aum", "etf_metrics.category"):
+        return "Faltan patrimonio y categoría en la fuente."
+    if text == "fundamentals.shares_diluted":
+        return "Faltan acciones diluidas en la fuente."
+    if "." in text and " " not in text:
+        tail = text.rsplit(".", 1)[-1]
+        label = _FIELD_NOTE_LABELS.get(tail)
+        if label is None:
+            label = re.sub(r"_", " ", tail).strip()
+            label = re.sub(
+                r"\b(?:pct|ttm|fy_latest|latest|52w|1y)\b",
+                " ",
+                label,
+                flags=re.IGNORECASE,
+            )
+            label = re.sub(r"\s+", " ", label).strip() or tail.replace("_", " ")
+        return f"Falta {label} en la fuente."
+    base = text.split("(", 1)[0].strip()
+    label = _FIELD_NOTE_LABELS.get(base)
+    if label is None:
+        sanitized = _sanitize_generic_note(base)
+        if sanitized is None:
+            return None
+        sanitized = sanitized.rstrip(".")
+        sanitized = sanitized[0].lower() + sanitized[1:]
+        return f"Falta {sanitized} en la fuente."
+    return f"Falta {label} en la fuente."
+
+
+def _build_report_notes(
+    report: CommitteeReport,
+    snapshot: TickerSnapshot,
+    dcf: Any,
+) -> list[str]:
+    notes: list[str] = []
+
+    def _add(note: str | None) -> None:
+        if note and note not in notes:
+            notes.append(note)
+
+    fallback_currency = (
+        dcf.currency
+        if dcf is not None and getattr(dcf, "currency", None)
+        else snapshot.currencies.trading_currency
+    )
+    for warning in list(snapshot.metadata.reconciliation_warnings):
+        _add(
+            _translate_warning_note(
+                warning, fallback_currency=fallback_currency
+            )
+        )
+    if dcf is not None:
+        for warning in list(dcf.warnings):
+            _add(
+                _translate_warning_note(
+                    warning, fallback_currency=fallback_currency
+                )
+            )
+    seen_fields: set[str] = set()
+    for field in [*snapshot.missing_fields, *report.missing_fields]:
+        key = str(field)
+        if key in seen_fields:
+            continue
+        seen_fields.add(key)
+        _add(_translate_missing_field_note(field))
+    return notes
+
+
+def _has_meaningful_memory_comparison(value: Any, cleaned: str) -> bool:
+    if value is None:
+        return False
+    raw = str(value).strip()
+    if not raw or raw == NA_VALUE:
+        return False
+    cleaned_text = str(cleaned).strip()
+    if not cleaned_text or cleaned_text in (NA_VALUE, MEMORY_EMPTY_TEXT):
+        return False
+    lowered = cleaned_text.lower()
+    if "sin evaluaciones previas registradas" in lowered:
+        return False
+    if lowered.startswith("sin historial") or "sin historial previo" in lowered:
+        return False
+    return True
+
+
+def _etf_type_label(snapshot: TickerSnapshot) -> str | None:
+    etf = snapshot.etf_metrics
+    if etf is None or etf.yield_pct is None or isinstance(etf.yield_pct, bool):
+        return None
+    try:
+        yield_value = float(etf.yield_pct)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(yield_value):
+        return None
+    return "Acumulación" if yield_value == 0.0 else "Distribución"
+
+
+def _bullet_line(text: str) -> str:
+    return f"• {escape_html(text)}"
+
+
 def _format_financials_period(metadata: Any) -> str:
     basis = metadata.financials_basis
     period = metadata.financials_period_end
@@ -385,13 +665,8 @@ def _clean_memory_comparison(value: Any) -> str:
     return text or NA_VALUE
 
 
-def _bullet_lines(items: Sequence[Any] | None, *, limit: int) -> list[str]:
-    rendered: list[str] = []
-    for item in list(items or [])[:limit]:
-        text = str(item).strip() if item is not None else ""
-        if text:
-            rendered.append(f"• {escape_html(text)}")
-    return rendered or ["• Ninguno"]
+def _bullet_lines(items: Sequence[Any] | None, *, limit: int = 3) -> list[str]:
+    return format_bullet_lines(items, limit=limit)
 
 
 def _format_telegram_report_messages(
@@ -401,7 +676,7 @@ def _format_telegram_report_messages(
     target_weight_pct: float | None,
     label: str | None = None,
 ) -> list[str]:
-    """Genera la vista previa HTML estructurada y escueta para Telegram móvil."""
+    """Genera la vista previa ejecutiva HTML y escueta para Telegram móvil."""
 
     decision = report.manager_decision
     dcf = snapshot.dcf
@@ -418,147 +693,179 @@ def _format_telegram_report_messages(
         else None
     )
 
-    label_prefix = f"{label} " if label else ""
+    action_key = str(report.action).strip().upper()
+    semaforo, action_label = _ACTION_PRESENTATION.get(
+        action_key,
+        ("⚪", action_key.replace("_", " ").capitalize()),
+    )
+    ticker_display = f"{label} {report.ticker}" if label else report.ticker
+    cadence_label = _CADENCE_LABELS.get(
+        str(report.cadence).strip().lower(), str(report.cadence).capitalize()
+    )
+    confidence = (
+        decision.confidence if decision is not None else NA_VALUE
+    )
+    subtitle_parts = [cadence_label, f"Confianza {confidence}"]
+    if report.data_quality in ("partial", "insufficient"):
+        subtitle_parts.append("Datos parciales")
+
     lines: list[str] = [
-        f"<b>Comité {escape_html(label_prefix + report.ticker)} — "
-        f"{escape_html(report.cadence)}</b>",
-        f"• <b>Acción</b>: {escape_html(report.action)}",
-        "• <b>Confianza</b>: "
-        f"{escape_html(decision.confidence if decision is not None else NA_VALUE)}",
-        f"• <b>Calidad datos</b>: {escape_html(report.data_quality)}",
+        f"{semaforo} <b>{escape_html(ticker_display)} · {escape_html(action_label)}</b>",
+        escape_html(" · ".join(subtitle_parts)),
         "",
-        "<b>Cifras Capa 0</b>",
-        "• <b>Precio actual</b>: "
-        f"{escape_html(_format_amount(snapshot.market.current_price, trading_currency))}",
-        "• <b>DCF intrínseco</b>: "
-        f"{escape_html(_format_amount(intrinsic, dcf_currency))}",
-        f"• <b>Upside DCF</b>: {escape_html(_format_pct(upside_pct))}",
     ]
 
     if snapshot.metadata.asset_type == "etf":
         etf = snapshot.etf_metrics
         ter = etf.expense_ratio_pct if etf is not None else None
-        yield_pct = etf.yield_pct if etf is not None else None
-        lines.append(f"• <b>TER</b>: {escape_html(_format_pct(ter))}")
-        lines.append(
-            f"• <b>Yield</b>: {escape_html(_format_pct(yield_pct))}"
+        etf_parts = [
+            f"Precio: {_format_amount(snapshot.market.current_price, trading_currency)}"
+        ]
+        ter_text = format_spanish_pct(ter, 2)
+        if ter_text != NA_VALUE:
+            etf_parts.append(f"TER: {ter_text}")
+        weight_text = format_spanish_pct(target_weight_pct, 1)
+        if weight_text != NA_VALUE:
+            etf_parts.append(f"Peso: {weight_text}")
+        lines.append(_bullet_line(" | ".join(etf_parts)))
+
+        etf_detail_parts: list[str] = []
+        etf_type = _etf_type_label(snapshot)
+        if etf_type:
+            etf_detail_parts.append(f"Tipo: {etf_type}")
+        return_1y_text = format_spanish_pct(snapshot.market.return_1y_pct, 1)
+        if return_1y_text != NA_VALUE:
+            etf_detail_parts.append(f"Retorno 1A: {return_1y_text}")
+        drawdown_text = format_spanish_pct(
+            snapshot.market.drawdown_52w_pct, 1
         )
+        if drawdown_text != NA_VALUE:
+            etf_detail_parts.append(f"Caída 52s: {drawdown_text}")
+        if etf_detail_parts:
+            lines.append(_bullet_line(" | ".join(etf_detail_parts)))
     else:
-        net_debt_assumptions = (
-            dcf.assumptions if dcf is not None else None
+        price_text = _format_amount(
+            snapshot.market.current_price, trading_currency
         )
+        dcf_amount_text = _format_amount(intrinsic, dcf_currency)
+        upside_text = format_spanish_pct(upside_pct, 1)
+        if intrinsic is not None and upside_text != NA_VALUE:
+            dcf_segment = f"DCF: {dcf_amount_text} ({upside_text})"
+        else:
+            dcf_segment = f"DCF: {dcf_amount_text}"
+        lines.append(
+            _bullet_line(f"Precio: {price_text} | {dcf_segment}")
+        )
+
+        assumptions = dcf.assumptions if dcf is not None else None
+        if assumptions is not None:
+            wacc_text = format_spanish_pct(assumptions.wacc, 1)
+            growth_text = format_spanish_pct(
+                assumptions.growth_rate_stage1, 1
+            )
+            terminal_text = format_spanish_pct(
+                assumptions.terminal_growth, 1
+            )
+            lines.append(
+                _bullet_line(
+                    f"Supuestos: WACC {wacc_text} · crec. {growth_text} "
+                    f"→ {terminal_text}"
+                )
+            )
+
+        ratios = snapshot.ratios
+        metric_parts: list[str] = []
+        if ratios is not None:
+            pe_forward_text = _format_multiple(ratios.pe_forward, 1)
+            if pe_forward_text != NA_VALUE:
+                metric_parts.append(f"PER fwd: {pe_forward_text}")
+            ev_ebitda_text = _format_multiple(ratios.ev_to_ebitda, 1)
+            if ev_ebitda_text != NA_VALUE:
+                metric_parts.append(f"EV/EBITDA: {ev_ebitda_text}")
+            fcf_yield_text = format_spanish_pct(ratios.fcf_yield_pct, 1)
+            if fcf_yield_text != NA_VALUE:
+                metric_parts.append(f"FCF yield: {fcf_yield_text}")
+        if metric_parts:
+            lines.append(_bullet_line(" | ".join(metric_parts)))
+
+        balance_parts: list[str] = []
         net_debt_used = (
-            net_debt_assumptions.net_debt_used
-            if net_debt_assumptions is not None
-            else None
+            assumptions.net_debt_used if assumptions is not None else None
         )
-        if net_debt_used is not None:
+        if net_debt_used is not None and not isinstance(net_debt_used, bool):
             try:
                 net_debt_number = float(net_debt_used)
             except (TypeError, ValueError):
-                net_debt_number = None
-            if (
-                net_debt_number is not None
-                and math.isfinite(net_debt_number)
-                and net_debt_number != 0
-            ):
+                net_debt_number = math.nan
+            if math.isfinite(net_debt_number) and net_debt_number != 0:
                 if net_debt_number < 0:
                     net_debt_label = "Caja neta"
                     net_debt_amount = abs(net_debt_number)
                 else:
                     net_debt_label = "Deuda neta"
                     net_debt_amount = net_debt_number
-                lines.append(
-                    f"• <b>{net_debt_label}</b>: "
-                    f"{escape_html(_format_compact_amount(net_debt_amount, dcf_currency))}"
+                compact_amount = _format_compact_amount(
+                    net_debt_amount, dcf_currency
                 )
-        lines.append(
-            "• <b>Periodo financiero</b>: "
-            f"{escape_html(_format_financials_period(snapshot.metadata))}"
+                if compact_amount != NA_VALUE:
+                    balance_parts.append(
+                        f"{net_debt_label}: +{compact_amount}"
+                    )
+        weight_text = format_spanish_pct(target_weight_pct, 1)
+        if weight_text != NA_VALUE:
+            balance_parts.append(f"Peso: {weight_text}")
+        if balance_parts:
+            lines.append(_bullet_line(" | ".join(balance_parts)))
+
+    if decision is not None:
+        rationale_text = str(decision.rationale).strip() or NA_VALUE
+        lines.extend(["", "<b>Lectura</b>", escape_html(rationale_text)])
+        lines.extend(
+            [
+                "",
+                "<b>A favor</b>",
+                *_bullet_lines(decision.key_bull_points, limit=3),
+                "",
+                "<b>En contra</b>",
+                *_bullet_lines(decision.key_bear_points, limit=3),
+                "",
+                "<b>Vigilar</b>",
+                *_bullet_lines(decision.next_watchpoints, limit=3),
+            ]
         )
-
-    lines.append(
-        f"• <b>Peso objetivo</b>: {escape_html(_format_pct(target_weight_pct, 1))}"
-    )
-
-    rationale = (
-        decision.rationale
-        if decision is not None
-        else (report.error or NA_VALUE)
-    )
-    summary_text = str(rationale).strip() or NA_VALUE
-    lines.extend(["", "<b>Resumen</b>", escape_html(summary_text)])
-
-    bull_points = decision.key_bull_points if decision is not None else []
-    bear_points = decision.key_bear_points if decision is not None else []
-    lines.extend(
-        ["", "<b>A favor (Bull)</b>", *_bullet_lines(bull_points, limit=5)]
-    )
-    lines.extend(
-        ["", "<b>En contra (Bear)</b>", *_bullet_lines(bear_points, limit=5)]
-    )
+    else:
+        lines.extend(
+            [
+                "",
+                "<b>Lectura</b>",
+                escape_html(
+                    "No se pudo completar el comité; revisa los registros."
+                ),
+            ]
+        )
 
     memory_value = (
-        decision.memory_comparison if decision is not None else NA_VALUE
+        decision.memory_comparison if decision is not None else None
     )
-    lines.extend(
-        [
-            "",
-            "<b>Memoria previa</b>",
-            escape_html(_clean_memory_comparison(memory_value)),
-        ]
-    )
-
-    watchpoints = decision.next_watchpoints if decision is not None else []
-    lines.extend(
-        [
-            "",
-            "<b>Próximos puntos a vigilar</b>",
-            *_bullet_lines(watchpoints, limit=5),
-        ]
-    )
-
-    reconciliation_warnings = list(snapshot.metadata.reconciliation_warnings)
-    dcf_warnings = list(dcf.warnings) if dcf is not None else []
-    missing_fields = (
-        list(snapshot.missing_fields)
-        if snapshot.missing_fields
-        else list(report.missing_fields)
-    )
-    alert_lines: list[str] = []
-    for warning in reconciliation_warnings:
-        text = str(warning).strip()
-        if text:
-            alert_lines.append(
-                f"• <b>Reconciliación</b>: {escape_html(text)}"
-            )
-    for warning in dcf_warnings:
-        text = str(warning).strip()
-        if text:
-            alert_lines.append(f"• <b>DCF</b>: {escape_html(text)}")
-    if missing_fields:
-        alert_lines.append(
-            "• <b>Campos faltantes</b>: "
-            f"{escape_html(', '.join(str(item) for item in missing_fields))}"
+    cleaned_memory = _clean_memory_comparison(memory_value)
+    if _has_meaningful_memory_comparison(memory_value, cleaned_memory):
+        lines.extend(
+            [
+                "",
+                "<b>Vs. revisión anterior</b>",
+                escape_html(cleaned_memory),
+            ]
         )
-    if alert_lines:
-        lines.extend(["", "<b>Alertas / faltantes</b>", *alert_lines])
 
-    providers = (
-        ", ".join(str(item) for item in report.providers_used)
-        if report.providers_used
-        else NA_VALUE
-    )
-    models = (
-        ", ".join(str(item) for item in report.models_used)
-        if report.models_used
-        else NA_VALUE
-    )
-    lines.append(
-        f"• <b>LLM</b>: llm_calls={report.llm_calls} | "
-        f"proveedores={escape_html(providers)} | "
-        f"modelos={escape_html(models)}"
-    )
+    notes = _build_report_notes(report, snapshot, dcf)
+    if notes:
+        lines.extend(
+            [
+                "",
+                "<b>Notas</b>",
+                *format_bullet_lines(notes, limit=len(notes)),
+            ]
+        )
 
     rendered = "\n".join(lines).strip()
     return split_html_message(
@@ -741,6 +1048,28 @@ def _scout_discarded_report(ticker: str, snapshot: TickerSnapshot) -> CommitteeR
     )
 
 
+def _log_committee_telemetry(report: CommitteeReport) -> None:
+    """Registra telemetría LLM en logs (nunca se muestra en Telegram)."""
+
+    providers = (
+        ", ".join(str(item) for item in report.providers_used)
+        if report.providers_used
+        else NA_VALUE
+    )
+    models = (
+        ", ".join(str(item) for item in report.models_used)
+        if report.models_used
+        else NA_VALUE
+    )
+    logger.info(
+        "Telemetría comité %s: llm_calls=%d | proveedores=%s | modelos=%s",
+        report.ticker,
+        report.llm_calls,
+        providers,
+        models,
+    )
+
+
 def _deliver_telegram_report(
     report: CommitteeReport,
     snapshot: TickerSnapshot,
@@ -804,8 +1133,19 @@ def _select_watchlist_items(
 def _run_scout_mode(args: argparse.Namespace, settings: Settings) -> int:
     try:
         watchlist_config = load_watchlist_config(args.watchlist)
+        active_items = [
+            item for item in watchlist_config.watchlist if item.active
+        ]
+        if not active_items:
+            print(
+                "Scout desactivado: no hay candidatas activas en la watchlist."
+            )
+            return 0
+        active_config = watchlist_config.model_copy(
+            update={"watchlist": active_items}
+        )
         selected, unknown_tickers = _select_watchlist_items(
-            watchlist_config, args.tickers
+            active_config, args.tickers
         )
     except (OSError, ValueError) as exc:
         print(
@@ -838,9 +1178,15 @@ def _run_scout_mode(args: argparse.Namespace, settings: Settings) -> int:
 
     if args.skip_llm:
         snapshots: list[TickerSnapshot] = []
+        risk_free_map = _load_risk_free_rate_map(args)
         for candidate in selected:
             try:
-                snapshot = _load_snapshot(candidate, settings, args.cache_dir)
+                snapshot = _load_snapshot(
+                    candidate,
+                    settings,
+                    args.cache_dir,
+                    risk_free_rate_by_currency=risk_free_map,
+                )
             except Exception as exc:
                 error_text = _safe_error(exc, settings)
                 failures.append({"ticker": candidate.ticker, "error": error_text})
@@ -858,6 +1204,7 @@ def _run_scout_mode(args: argparse.Namespace, settings: Settings) -> int:
     reports: list[CommitteeReport] = []
     discarded_lines: list[str] = []
     processed = 0
+    risk_free_map = _load_risk_free_rate_map(args)
     llm_client: LLMClient | None = None
     llm_router: LLMRouter | None = None
     node_roles: dict[str, str] | None = None
@@ -866,7 +1213,12 @@ def _run_scout_mode(args: argparse.Namespace, settings: Settings) -> int:
     try:
         for candidate in selected:
             try:
-                snapshot = _load_snapshot(candidate, settings, args.cache_dir)
+                snapshot = _load_snapshot(
+                    candidate,
+                    settings,
+                    args.cache_dir,
+                    risk_free_rate_by_currency=risk_free_map,
+                )
             except Exception as exc:
                 error_text = _safe_error(exc, settings)
                 failures.append({"ticker": candidate.ticker, "error": error_text})
@@ -924,6 +1276,7 @@ def _run_scout_mode(args: argparse.Namespace, settings: Settings) -> int:
                 failures.append({"ticker": candidate.ticker, "error": error_text})
                 logger.error("Comité falló para %s: %s", candidate.ticker, error_text)
                 continue
+            _log_committee_telemetry(report)
 
             if report.error or report.manager_decision is None:
                 failure_error = report.error or "El comité no produjo ManagerDecision."
@@ -1060,9 +1413,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.skip_llm:
         snapshots: list[TickerSnapshot] = []
+        risk_free_map = _load_risk_free_rate_map(args)
         for position in selected:
             try:
-                snapshot = _load_snapshot(position, settings, args.cache_dir)
+                snapshot = _load_snapshot(
+                    position,
+                    settings,
+                    args.cache_dir,
+                    risk_free_rate_by_currency=risk_free_map,
+                )
             except Exception as exc:
                 error_text = _safe_error(exc, settings)
                 failures.append({"ticker": position.ticker, "error": error_text})
@@ -1084,6 +1443,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     rounds = _resolve_debate_rounds(args, config)
     reports: list[CommitteeReport] = []
     processed = 0
+    risk_free_map = _load_risk_free_rate_map(args)
     llm_client: LLMClient | None = None
     llm_router: LLMRouter | None = None
     node_roles: dict[str, str] | None = None
@@ -1106,7 +1466,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         for position in selected:
             try:
-                snapshot = _load_snapshot(position, settings, args.cache_dir)
+                snapshot = _load_snapshot(
+                    position,
+                    settings,
+                    args.cache_dir,
+                    risk_free_rate_by_currency=risk_free_map,
+                )
             except Exception as exc:
                 error_text = _safe_error(exc, settings)
                 failures.append({"ticker": position.ticker, "error": error_text})
@@ -1133,6 +1498,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 failures.append({"ticker": position.ticker, "error": error_text})
                 logger.error("Comité falló para %s: %s", position.ticker, error_text)
                 continue
+            _log_committee_telemetry(report)
 
             if report.error or report.manager_decision is None:
                 failure_error = report.error or "El comité no produjo ManagerDecision."

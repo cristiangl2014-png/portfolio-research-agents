@@ -153,3 +153,25 @@ node_roles:
 """
     with pytest.raises(ValueError):
         parse_models_yaml(text)
+
+
+def test_models_yaml_defaults_empty_risk_free_rate_by_currency() -> None:
+    config = load_models_config(MODELS_YAML)
+    assert config.risk_free_rate_by_currency == {}
+
+
+def test_models_config_normalizes_and_validates_risk_free_rate_by_currency() -> None:
+    base = "roles:\n  bulk:\n    - provider: gemini\n      model: test-model\n"
+    assert parse_models_yaml(base).risk_free_rate_by_currency == {}
+    assert (
+        parse_models_yaml(base + "risk_free_rate_by_currency: null\n")
+        .risk_free_rate_by_currency
+        == {}
+    )
+    config = parse_models_yaml(
+        base + "risk_free_rate_by_currency:\n  eur: 2.75\n"
+    )
+    assert config.risk_free_rate_by_currency == {"EUR": 2.75}
+    for bad in ("{EUR: -0.1}", "{EUR: true}", "{EUR: 'abc'}", "{'': 1.0}"):
+        with pytest.raises(ValueError):
+            parse_models_yaml(base + f"risk_free_rate_by_currency: {bad}\n")

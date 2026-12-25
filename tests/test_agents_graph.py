@@ -194,8 +194,10 @@ def test_prompts_include_target_weight_units_memory_and_mobile_rules() -> None:
     assert "331.839 MM USD" in rules
     assert "Sin evaluaciones previas registradas." in rules
     assert 'sin añadir "=> N/A" ni sufijos inventados' in rules
-    assert "máximo 5 bullets en key_bull_points y key_bear_points" in rules
-    assert "máximo 4 en next_watchpoints" in rules
+    assert "máximo 3 puntos cortos en key_bull_points" in rules
+    assert "máximo 3 en key_bear_points" in rules
+    assert "máximo 3 en next_watchpoints" in rules
+    assert "sin repetir ideas ni obviedades" in rules
 
     system_prompts = [
         prompts.NEWS_TRIAGE_SYSTEM_PROMPT,
@@ -209,7 +211,7 @@ def test_prompts_include_target_weight_units_memory_and_mobile_rules() -> None:
         assert "target_weight_pct" in system_prompt
         assert "mil M" in system_prompt
         assert 'sin añadir "=> N/A"' in system_prompt
-        assert "máximo 5 bullets" in system_prompt
+        assert "máximo 3 puntos cortos" in system_prompt
 
     manager = prompts.MANAGER_SYSTEM_PROMPT
     assert "peso objetivo personal del inversor" in manager
@@ -219,6 +221,14 @@ def test_prompts_include_target_weight_units_memory_and_mobile_rules() -> None:
         'sin añadir "=> N/A"'
         in manager
     )
+    assert "2–3 frases directas" in manager
+    assert "máximo 3 puntos cortos" in manager
+    assert "capex_to_ocf >= 50 %" in manager
+    assert "PER forward" in manager
+    assert "EV/EBITDA" in manager
+    assert "FCF yield" in manager
+    assert "márgenes" in manager
+    assert "REVISAR_TESIS" in manager
 
 
 def test_daily_without_material_event_short_circuits_to_ruido() -> None:
@@ -603,6 +613,38 @@ def test_base_context_derives_positive_and_negative_net_debt_without_inversion()
     assert negative_derived["caja_neta_positiva"] == 150.0
     assert "MÁS efectivo que deuda" in negative_derived["linea"]
     assert "NO escribir 'caja neta negativa'" in negative_derived["linea"]
+
+
+def test_base_context_derives_capex_to_ocf_for_manager_guardrail() -> None:
+    bundle = json.loads(
+        (FIXTURES / "equity_us_complete.json").read_text(encoding="utf-8")
+    )
+    bundle["fundamentals"]["capex_ttm"] = 90_000_000.0
+    snapshot = build_snapshot(bundle)
+    context = prompts.build_base_context(
+        ticker="EXUS",
+        target_weight_pct=10.0,
+        thesis_notes="Tesis",
+        snapshot=snapshot,
+    )
+    assert prompts.derive_capex_to_ocf(snapshot) == pytest.approx(64.29, abs=0.01)
+    assert context["capex_to_ocf"] == pytest.approx(64.29, abs=0.01)
+    assert snapshot.dcf is not None
+    assert any("capex atípico" in warning for warning in snapshot.dcf.warnings)
+    manager_user_prompt = prompts.build_manager_user_prompt(
+        context,
+        fundamental_analysis=None,
+        news_triage=None,
+        debate_rounds=(),
+        memory_history="Sin evaluaciones previas registradas.",
+    )
+    assert "capex_to_ocf" in manager_user_prompt
+    assert "64.29" in manager_user_prompt
+    manager_rules = prompts.MANAGER_SYSTEM_PROMPT
+    assert "capex_to_ocf >= 50 %" in manager_rules
+    for metric in ("PER forward", "EV/EBITDA", "FCF yield", "márgenes"):
+        assert metric in manager_rules
+    assert 'no bases "REVISAR_TESIS" solo en el DCF' in manager_rules
 
 
 def test_etf_accumulation_prompt_warns_against_zero_yield_red_flag() -> None:

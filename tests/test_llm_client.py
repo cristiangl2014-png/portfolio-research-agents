@@ -740,3 +740,135 @@ def test_llm_router_daily_quota_fast_fails_inside_multi_model_gemini_pool() -> N
     ]
     assert sleeps == []
     router.close()
+
+@pytest.mark.parametrize(
+    "quota_body",
+    [
+        {
+            "error": {
+                "code": 429,
+                "message": "Resource exhausted",
+                "details": [
+                    {
+                        "violations": [
+                            {
+                                "quotaId": (
+                                    "GenerateRequestsPerDayPerProjectPerModel-"
+                                    "FreeTier"
+                                )
+                            }
+                        ]
+                    }
+                ],
+            }
+        },
+        {
+            "error": {
+                "code": 429,
+                "message": "Quota exceeded",
+                "details": [{"violations": [{"quotaId": "free-tier"}]}],
+                "limit": 0,
+            }
+        },
+    ],
+)
+def test_daily_quota_circuit_breaker_skips_http_and_warns_once(
+    quota_body: dict,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    requests: list[str] = []
+    sleeps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "generativelanguage.googleapis.com":
+            requests.append("gemini")
+            return httpx.Response(
+                429,
+                headers={"Retry-After": "60"},
+                json=quota_body,
+            )
+        requests.append("groq")
+        return httpx.Response(200, json=_openai_body("ok groq"))
+
+    client = LLMClient(
+        [
+            _provider("gemini", "quota-gemini-model", GEMINI_KEY),
+            _provider("groq", "quota-groq-model", GROQ_KEY),
+        ],
+        max_retries=3,
+        backoff_base=0.5,
+        backoff_factor=2.0,
+        jitter=0.0,
+        sleeper=sleeps.append,
+        transport=httpx.MockTransport(handler),
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="src.agents.llm_client"):
+        first = client.generate_text("sys", "usr")
+        second = client.generate_text("sys", "usr")
+
+    assert first.provider == "groq"
+    assert second.provider == "groq"
+    assert first.text == "ok groq"
+    assert second.text == "ok groq"
+    # La segunda llamada no repite HTTP contra el modelo agotado.
+    assert requests == ["gemini", "groq", "groq"]
+    assert sleeps == []
+    quota_warnings = [
+        record
+        for record in caplog.records
+        if record.name == "src.agents.llm_client"
+        and "cuota diaria" in record.getMessage()
+    ]
+    assert len(quota_warnings) == 1
+    assert "quota-gemini-model" in quota_warnings[0].getMessage()
+
+
+def test_llm_router_daily_quota_block_is_shared_across_roles(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "generativelanguage.googleapis.com":
+            requests.append("gemini")
+            return httpx.Response(
+                429,
+                json={"error": {"message": "Resource exhausted PerDay"}},
+            )
+        requests.append("groq")
+        return httpx.Response(200, json=_openai_body("ok groq"))
+
+    router = LLMRouter(
+        {
+            "bulk": [
+                _provider("gemini", "shared-gemini-model", GEMINI_KEY),
+                _provider("groq", "shared-groq-model", GROQ_KEY),
+            ],
+            "critical": [
+                _provider("gemini", "shared-gemini-model", GEMINI_KEY),
+                _provider("groq", "shared-groq-model", GROQ_KEY),
+            ],
+        },
+        max_retries=2,
+        jitter=0.0,
+        sleeper=lambda _: None,
+        transport=httpx.MockTransport(handler),
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="src.agents.llm_client"):
+        bulk = router.for_role("bulk").generate_text("sys", "usr")
+        critical = router.for_role("critical").generate_text("sys", "usr")
+
+    assert bulk.text == "ok groq"
+    assert critical.text == "ok groq"
+    # El par (provider, model) bloqueado se comparte entre roles: 1 solo HTTP a Gemini.
+    assert requests == ["gemini", "groq", "groq"]
+    quota_warnings = [
+        record
+        for record in caplog.records
+        if record.name == "src.agents.llm_client"
+        and "cuota diaria" in record.getMessage()
+    ]
+    assert len(quota_warnings) == 1
+    router.close()
