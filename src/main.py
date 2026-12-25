@@ -836,6 +836,23 @@ def _run_scout_mode(args: argparse.Namespace, settings: Settings) -> int:
     for failure in failures:
         logger.warning("Ticker %s omitido: %s", failure["ticker"], failure["error"])
 
+    if args.skip_llm:
+        snapshots: list[TickerSnapshot] = []
+        for candidate in selected:
+            try:
+                snapshot = _load_snapshot(candidate, settings, args.cache_dir)
+            except Exception as exc:
+                error_text = _safe_error(exc, settings)
+                failures.append({"ticker": candidate.ticker, "error": error_text})
+                logger.error("Capa 0 falló para %s: %s", candidate.ticker, error_text)
+                continue
+            snapshots.append(snapshot)
+        if snapshots:
+            print(_format_skip_llm_table(snapshots))
+        for failure in failures:
+            print(f"FALLO {failure['ticker']}: {failure['error']}", file=sys.stderr)
+        return 0 if snapshots and not failures else 1
+
     memory_store = MemoryStore(args.memory_dir)
     rounds = int(args.debate_rounds) if args.debate_rounds is not None else 1
     reports: list[CommitteeReport] = []

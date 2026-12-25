@@ -245,6 +245,58 @@ def test_daily_omits_etf_without_include_etfs_and_processes_with_flag(
     assert "omitido" not in captured_included.out.lower()
 
 
+def test_scout_skip_llm_runs_only_layer0_without_llm_memory_or_telegram(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    watchlist_path = _write_watchlist(tmp_path, ["ADSK"])
+    monkeypatch.setattr(
+        main_module, "load_settings", lambda: Settings.from_env(env={})
+    )
+    monkeypatch.setattr(
+        main_module,
+        "fetch_ticker_bundle",
+        lambda ticker, asset_type, **kwargs: _equity_bundle(ticker),
+    )
+
+    def fail_llm(*args: Any, **kwargs: Any):
+        raise AssertionError("Scout --skip-llm no debe instanciar LLM")
+
+    def fail_router(*args: Any, **kwargs: Any):
+        raise AssertionError("Scout --skip-llm no debe instanciar LLMRouter")
+
+    def fail_telegram(*args: Any, **kwargs: Any):
+        raise AssertionError("Scout --skip-llm no debe instanciar Telegram")
+
+    monkeypatch.setattr(main_module, "LLMClient", fail_llm)
+    monkeypatch.setattr(main_module, "LLMRouter", fail_router)
+    monkeypatch.setattr(main_module, "TelegramClient", fail_telegram)
+    memory_dir = tmp_path / "memory-scout-skip-llm"
+
+    rc = main_module.main(
+        [
+            "--mode",
+            "scout",
+            "--watchlist",
+            str(watchlist_path),
+            "--skip-llm",
+            "--memory-dir",
+            str(memory_dir),
+            "--cache-dir",
+            str(tmp_path / "cache"),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert "Resumen Capa 0 (--skip-llm):" in captured.out
+    assert "ADSK" in captured.out
+    assert "accion=" not in captured.out
+    assert "[DRY-RUN]" not in captured.out
+    assert not memory_dir.exists()
+    assert captured.err == ""
+
+
 def test_scout_without_signal_has_zero_llm_calls_no_memory_and_no_preview(
     tmp_path: Path,
     monkeypatch,
