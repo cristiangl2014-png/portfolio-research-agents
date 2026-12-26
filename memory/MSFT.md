@@ -1,5 +1,32 @@
 # Historial de evaluaciones — MSFT
 
+## 2026-12-26T01:33:09.438811Z — VIGILAR
+
+- **Cadencia:** daily
+- **Acción:** VIGILAR
+- **DCF intrínseco:** 151.0924
+- **Precio en revisión:** 466.63
+- **Calidad de datos:** complete
+- **Campos faltantes:** Ninguno
+- **LLM proveedor:** groq
+- **LLM modelo:** openai/gpt-oss-120b
+
+### Resumen de tesis
+
+No hay eventos materiales ni deterioro operativo que justifiquen cambiar la tesis; los múltiplos de mercado siguen razonables pese al gran desfase del DCF y el CapEx sigue elevado.
+
+### Puntos positivos
+
+- Ingresos crecieron 17,79 % y beneficio neto 31,34 % YoY.
+- Márgenes sobresalientes: bruto 67,94 %, operativo 46,78 %, neto 40,31 %.
+- Caja neta positiva de 20,02 mil M USD, con efectivo e inversiones de 76,84 mil M USD frente a deuda de 56,83 mil M USD.
+
+### Puntos negativos
+
+- Valoración DCF muy por debajo del precio (intrínseco 151,09 USD vs 466,63 USD).
+- CapEx representa 63,38 % del flujo de caja operativo, comprimiendo el FCF.
+- Discrepancias significativas en datos de deuda y efectivo entre fuentes.
+
 ## 2026-12-25T21:08:18.078271Z — VIGILAR
 
 - **Cadencia:** weekly

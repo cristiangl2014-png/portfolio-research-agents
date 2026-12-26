@@ -1,0 +1,25 @@
+[
+  {
+    "ticker": "AMZN",
+    "recorded_at_utc": "2026-12-26T01:34:34.323864Z",
+    "cadence": "daily",
+    "action": "REVISAR_TESIS",
+    "thesis_summary": "El DCF indica un valor intrínseco de 14,56 USD frente al precio actual de 274,21 USD, lo que implica una sobrevaloración extrema. Además, el capex representa el 94,48 % del flujo de caja operativo, reduciendo el FCF a solo 7,70 mil M USD y generando un FCF yield de 0,26 %, mientras que el PE forward de 25,08 y el EV/EBITDA de 19,95 siguen siendo elevados.",
+    "key_bull_points": [
+      "Crecimiento interanual de ingresos del 12,38 %",
+      "Incremento del beneficio neto del 31,09 % YoY",
+      "Caja neta positiva de 57,38 mil M USD"
+    ],
+    "key_bear_points": [
+      "Valor intrínseco de 14,56 USD vs precio 274,21 USD (sobrevaloración extrema)",
+      "Capex equivale al 94,48 % del OCF, limitando el flujo de caja libre",
+      "FCF yield de 0,26 % y PE forward de 25,08 indican precios altos"
+    ],
+    "dcf_intrinsic": 14.5612,
+    "price_at_review": 274.21,
+    "data_quality": "complete",
+    "missing_fields": [],
+    "llm_provider_used": "groq",
+    "llm_model_used": "openai/gpt-oss-120b"
+  }
+]

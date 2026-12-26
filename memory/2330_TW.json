@@ -1,0 +1,25 @@
+[
+  {
+    "ticker": "2330.TW",
+    "recorded_at_utc": "2026-12-26T01:38:48.205579Z",
+    "cadence": "daily",
+    "action": "VIGILAR",
+    "thesis_summary": "El modelo DCF muestra una sobrevaloración extrema (-68,24 % de upside), pero los múltiplos de mercado (PER forward 14,14, EV/EBITDA 14,70) y los márgenes operativos (65,85 % bruto, 57,96 % operativo) son razonables y la empresa posee caja neta positiva. Sin eventos materiales recientes, mantengo la tesis y vigilo los riesgos de capex elevado y la exposición geopolítica.",
+    "key_bull_points": [
+      "Márgenes operativos muy altos (gross 65,85 %, operativo 57,96 %)",
+      "ROE superior al 36 %",
+      "Caja neta positiva de 2.063,49 mil M TWD"
+    ],
+    "key_bear_points": [
+      "Capex absorbe el 66,66 % del OCF, limitando generación de efectivo",
+      "DCF indica precio intrínseco 673,22 TWD vs cotización 2.120,00 TWD",
+      "Riesgo geopolítico en Taiwán que podría afectar la producción"
+    ],
+    "dcf_intrinsic": 673.2203,
+    "price_at_review": 2120.0,
+    "data_quality": "complete",
+    "missing_fields": [],
+    "llm_provider_used": "groq",
+    "llm_model_used": "openai/gpt-oss-120b"
+  }
+]

@@ -1,0 +1,17 @@
+[
+  {
+    "ticker": "V",
+    "recorded_at_utc": "2026-12-26T01:37:34.397388Z",
+    "cadence": "daily",
+    "action": "RUIDO",
+    "thesis_summary": "Cadencia daily sin evento material ni cambio/alerta grave; se omite el comité completo para ahorrar cuota LLM. Los titulares recientes reflejan movimientos de mercado alcistas, análisis sobre competidores como PayPal y menciones institucionales sobre carteras de fondos, pero no constituyen eventos fundamentales ni cambios materiales en la tesis a largo plazo de Visa.",
+    "key_bull_points": [],
+    "key_bear_points": [],
+    "dcf_intrinsic": 217.932,
+    "price_at_review": 447.41,
+    "data_quality": "complete",
+    "missing_fields": [],
+    "llm_provider_used": "gemini",
+    "llm_model_used": "gemini-3.5-flash-lite"
+  }
+]
